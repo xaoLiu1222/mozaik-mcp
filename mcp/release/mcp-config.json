@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "mozaik": {
+      "command": "<PACKAGE_DIR>\\Mcp\\mozaik-mcp.exe",
+      "args": [],
+      "env": {}
+    }
+  }
+}

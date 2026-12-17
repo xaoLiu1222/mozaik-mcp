@@ -1,0 +1,64 @@
+"""Static safety contract checks for the MCP implementation.
+
+The operator requires no global pointer/keyboard injection and no foreground
+activation. The worker RPC surface must not re-introduce those capabilities.
+"""
+
+from __future__ import annotations
+
+import io
+import re
+import sys
+import tokenize
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+APP = ROOT / "mcp" / "mozaik_app"
+FORBIDDEN_CODE_NAMES = {
+    "SetForegroundWindow",
+    "SwitchToThisWindow",
+    "click_input",
+    "send_keys",
+    "SendInput",
+    "mouse_event",
+    "keybd_event",
+    "activate_window",
+    "switch_window",
+}
+
+
+def code_names(path: Path) -> set[str]:
+    names: set[str] = set()
+    with path.open("r", encoding="utf-8") as fh:
+        for tok in tokenize.generate_tokens(fh.readline):
+            if tok.type == tokenize.NAME:
+                names.add(tok.string)
+    return names
+
+
+def main() -> int:
+    failures: list[str] = []
+    for path in sorted(APP.glob("*.py")):
+        names = code_names(path)
+        for name in sorted(names & FORBIDDEN_CODE_NAMES):
+            failures.append(f"{path.name}: forbidden code identifier {name!r}")
+    worker = (APP / "worker.py").read_text(encoding="utf-8")
+    m = re.search(r"^_KnownInfoTitles\s*=\s*(\{[^\n]*\})", worker, re.M)
+    if not m:
+        failures.append("worker.py: _KnownInfoTitles definition not found")
+    elif "Warning" in m.group(1):
+        failures.append("worker.py: Warning is auto-confirmed during close_app")
+    server = (APP / "server_impl.py").read_text(encoding="utf-8")
+    m = re.search(r"def ui_menu\(.*?\n(?:.*?\n){0,12}?    return (actions\.[^\n]+)", server, re.S)
+    if not m or not m.group(1).startswith("actions.menu_command("):
+        failures.append("server_impl.py: ui_menu must go through actions.menu_command for visible-session guard")
+    if failures:
+        for f in failures:
+            print("FAIL", f)
+        return 1
+    print("PASS safety contract: no foreground/injection APIs, no dormant foreground RPC, Warning not auto-confirmed, ui_menu guarded")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
