@@ -84,11 +84,11 @@ def is_hidden(session: Session) -> bool:
     return session.mode == "hidden" and not session.attached
 
 
-def _ignore_window(w: dict) -> bool:
+def _excluded_window(w: dict, *, allow_untitled: bool = False) -> bool:
     title = (w.get("title") or "").strip()
     cls = (w.get("class") or "").strip().lower()
     proc = (w.get("process") or "").strip().lower()
-    if not title:
+    if not title and not allow_untitled:
         return True
     if w.get("class") in _IGNORE_CLASSES or cls in _IGNORE_CLASSES:
         return True
@@ -96,7 +96,18 @@ def _ignore_window(w: dict) -> bool:
         return True
     if proc not in ("mozaik.exe", "optimize.exe"):
         return True
+    if title.startswith(_MAIN_PREFIX) or title.startswith(_OPT_PREFIX):
+        return True
     return False
+
+
+def _ignore_window(w: dict) -> bool:
+    return _excluded_window(w)
+
+
+def _dialog_candidates(session: Session) -> list[dict]:
+    """Dialog-like target windows, including untitled/localized modal dialogs."""
+    return [w for w in windows(session) if not _excluded_window(w, allow_untitled=True)]
 
 
 def other_windows(session: Session, *, allow_titles: set[str] | None = None,
@@ -110,8 +121,6 @@ def other_windows(session: Session, *, allow_titles: set[str] | None = None,
         if title in allow_titles:
             continue
         if any(title.startswith(p) for p in allow_prefixes):
-            continue
-        if title.startswith(_MAIN_PREFIX) or title.startswith(_OPT_PREFIX):
             continue
         out.append(w)
     return out
@@ -225,21 +234,26 @@ def _dismiss_info_prompt(session: Session, win: dict) -> tuple[bool, str | None]
     return True, msg
 
 
+def _handle_info_prompts_once(session: Session) -> tuple[list[str], bool]:
+    messages: list[str] = []
+    for w in windows(session):
+        if (w.get("title") or "").strip() not in _INFO_PROMPT_TITLES:
+            continue
+        ok, msg = _dismiss_info_prompt(session, w)
+        if msg is not None:
+            messages.append(str(msg))
+        if ok:
+            time.sleep(0.25)
+            return messages, True
+    return messages, False
+
+
 def handle_info_prompts(session: Session, max_rounds: int = 12) -> list[str]:
     """Dismiss informational prompts only. Save/Warning/unknown dialogs stay untouched."""
     messages: list[str] = []
     for _ in range(max_rounds):
-        handled = False
-        for w in windows(session):
-            if (w.get("title") or "").strip() not in _INFO_PROMPT_TITLES:
-                continue
-            ok, msg = _dismiss_info_prompt(session, w)
-            if msg is not None:
-                messages.append(str(msg))
-            if ok:
-                handled = True
-                time.sleep(0.25)
-                break
+        batch, handled = _handle_info_prompts_once(session)
+        messages.extend(batch)
         if not handled:
             break
     return messages
@@ -252,9 +266,9 @@ def handle_auto_prompts(session: Session, max_rounds: int = 12) -> list[str]:
     """
     messages: list[str] = []
     for _ in range(max_rounds):
-        info_messages = handle_info_prompts(session, max_rounds=1)
-        if info_messages:
-            messages.extend(info_messages)
+        batch, handled_info = _handle_info_prompts_once(session)
+        if handled_info:
+            messages.extend(batch)
             continue
         found = False
         for w in windows(session):
@@ -3106,7 +3120,8 @@ def _radio_selected(session: Session, node_id: str) -> bool:
     if "selected" in st:
         return bool(st.get("selected"))
     toggle = st.get("toggle_state")
-    return bool(toggle) if isinstance(toggle, int) else False
+    # UIA ToggleState: 0=Off, 1=On, 2=Indeterminate; only On counts as selected.
+    return isinstance(toggle, int) and toggle == 1
 
 
 def _read_units_radios(session: Session, hwnd: str) -> dict[str, bool | None]:
@@ -3196,7 +3211,7 @@ def set_units(session: Session, units: str, display: str | None = None,
     deadline = time.time() + 15
     while time.time() < deadline:
         handle_info_prompts(session)
-        for w in other_windows(session):
+        for w in _dialog_candidates(session):
             if find_elements(session, window_hwnd=str(w["hwnd"]), automation_id="Millimeters_RadioButton", max_results=1):
                 dlg = w
                 break
@@ -3290,7 +3305,7 @@ def admin_center(session: Session, enable_admin_controls: bool | None = None) ->
     deadline = time.time() + 15
     while time.time() < deadline:
         handle_info_prompts(session)
-        for w in other_windows(session):
+        for w in _dialog_candidates(session):
             if "Admin Center" in (w.get("title") or "") or _find_admin_center_checkbox(session, str(w["hwnd"])):
                 dlg = w
                 break
@@ -3313,12 +3328,17 @@ def admin_center(session: Session, enable_admin_controls: bool | None = None) ->
     control = {"controlType": cb.get("control_type"), "name": cb.get("name") or "",
                "automationId": cb.get("automation_id") or "", "enabled": cb.get("enabled")}
     messages: list[str] = []
+    result: dict | None = None
     try:
         try:
             st = wreq(session, "get_state", timeout=10, node_id=cb["id"])
             if "toggle_state" not in st:
                 raise AppError("ui_unavailable", "Admin Center checkbox does not expose TogglePattern state")
-            before = bool(st.get("toggle_state"))
+            state = st.get("toggle_state")
+            if state not in (0, 1):
+                raise AppError("ui_unavailable", "Admin Center checkbox has an indeterminate ToggleState",
+                               {"toggleState": state})
+            before = state == 1
         except AppError:
             raise
         except Exception as ex:
@@ -3338,7 +3358,11 @@ def admin_center(session: Session, enable_admin_controls: bool | None = None) ->
                 raise AppError("ui_unavailable", f"could not re-read Admin Center checkbox state: {ex}")
             if "toggle_state" not in st:
                 raise AppError("ui_unavailable", "Admin Center checkbox state is unreadable after toggle")
-            after = bool(st.get("toggle_state"))
+            state = st.get("toggle_state")
+            if state not in (0, 1):
+                raise AppError("ui_unavailable", "Admin Center checkbox has an indeterminate ToggleState after toggle",
+                               {"toggleState": state})
+            after = state == 1
             if after != bool(enable_admin_controls):
                 raise AppError("admin_controls_toggle_failed", "Admin Center checkbox did not change as requested",
                                {"expected": bool(enable_admin_controls), "before": before, "after": after})
@@ -3399,12 +3423,15 @@ def admin_center(session: Session, enable_admin_controls: bool | None = None) ->
             result["note"] = "; ".join(notes)
         return result
     finally:
-        try:
-            if any(w.get("hwnd") == dlg.get("hwnd") for w in windows(session)):
-                wreq(session, "close_window", timeout=15, window_hwnd=hwnd)
-                time.sleep(0.4)
-        except Exception:
-            pass
+        # Only clean up when exiting with an exception; a normal result already
+        # reflects the final closed state after its own close attempts.
+        if result is None:
+            try:
+                if any(w.get("hwnd") == dlg.get("hwnd") for w in windows(session)):
+                    wreq(session, "close_window", timeout=15, window_hwnd=hwnd)
+                    time.sleep(0.4)
+            except Exception:
+                pass
 
 
 def export_cutlist(session: Session, format: str = "csv", dest_dir: str = "") -> dict:

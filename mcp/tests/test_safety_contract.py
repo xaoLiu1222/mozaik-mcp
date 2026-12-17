@@ -65,12 +65,23 @@ def main() -> int:
             failures.append(f"actions.py: {fn} must not auto-answer Save prompts via handle_auto_prompts")
         if "handle_info_prompts(" not in body:
             failures.append(f"actions.py: {fn} must dismiss informational prompts only")
+        if "other_windows(" in body:
+            failures.append(f"actions.py: {fn} must include untitled dialogs via _dialog_candidates")
+        if "_dialog_candidates(" not in body:
+            failures.append(f"actions.py: {fn} must discover dialogs by control ID via _dialog_candidates")
+    auto = re.search(r"^def handle_auto_prompts\(.*?(?=^def |\Z)", actions, re.M | re.S)
+    if not auto or "_handle_info_prompts_once(" not in auto.group(0):
+        failures.append("actions.py: handle_auto_prompts must track handled info prompts independent of message text")
+    radio = re.search(r"^def _radio_selected\(.*?(?=^def |\Z)", actions, re.M | re.S)
+    if not radio or "toggle == 1" not in radio.group(0):
+        failures.append("actions.py: _radio_selected must treat only UIA ToggleState 1 as selected")
     if failures:
         for f in failures:
             print("FAIL", f)
         return 1
     print("PASS safety contract: no foreground/injection APIs, no dormant foreground RPC, Warning not auto-confirmed, "
-          "ui_menu guarded, Admin Center/Units use info-only prompts and no single-checkbox fallback")
+          "ui_menu guarded, Admin Center/Units use info-only prompts, untitled dialog discovery, "
+          "no single-checkbox fallback, and explicit toggle-state parsing")
     return 0
 
 
