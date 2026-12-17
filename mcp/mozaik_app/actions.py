@@ -207,6 +207,44 @@ def _first_button(session: Session, hwnd: str, aids: tuple[str, ...], names: tup
     return None
 
 
+_INFO_PROMPT_TITLES = ("Notice", "Done.", "Success", "Finished")
+
+
+def _dismiss_info_prompt(session: Session, win: dict) -> tuple[bool, str | None]:
+    msg = None
+    edit = find_elements(session, window_hwnd=str(win["hwnd"]), automation_id="MessageTextBox", max_results=1)
+    if edit:
+        try:
+            msg = wreq(session, "get_state", timeout=10, node_id=edit[0]["id"]).get("value")
+        except Exception:
+            pass
+    button = _first_button(session, str(win["hwnd"]), ("OK_Button",), ("OK",))
+    if not button:
+        return False, msg
+    invoke(session, button)
+    return True, msg
+
+
+def handle_info_prompts(session: Session, max_rounds: int = 12) -> list[str]:
+    """Dismiss informational prompts only. Save/Warning/unknown dialogs stay untouched."""
+    messages: list[str] = []
+    for _ in range(max_rounds):
+        handled = False
+        for w in windows(session):
+            if (w.get("title") or "").strip() not in _INFO_PROMPT_TITLES:
+                continue
+            ok, msg = _dismiss_info_prompt(session, w)
+            if msg is not None:
+                messages.append(str(msg))
+            if ok:
+                handled = True
+                time.sleep(0.25)
+                break
+        if not handled:
+            break
+    return messages
+
+
 def handle_auto_prompts(session: Session, max_rounds: int = 12) -> list[str]:
     """Auto-handle informational notices and auto-save prompts (Yes), returning messages.
 
@@ -214,25 +252,13 @@ def handle_auto_prompts(session: Session, max_rounds: int = 12) -> list[str]:
     """
     messages: list[str] = []
     for _ in range(max_rounds):
+        info_messages = handle_info_prompts(session, max_rounds=1)
+        if info_messages:
+            messages.extend(info_messages)
+            continue
         found = False
         for w in windows(session):
             title = (w.get("title") or "").strip()
-            if title in ("Notice", "Done.", "Success", "Finished"):
-                msg = None
-                edit = find_elements(session, window_hwnd=str(w["hwnd"]), automation_id="MessageTextBox", max_results=1)
-                if edit:
-                    try:
-                        msg = wreq(session, "get_state", timeout=10, node_id=edit[0]["id"]).get("value")
-                    except Exception:
-                        pass
-                button = _first_button(session, str(w["hwnd"]), ("OK_Button",), ("OK",))
-                if button:
-                    invoke(session, button)
-                if msg is not None:
-                    messages.append(str(msg))
-                found = True
-                time.sleep(0.25)
-                break
             if title in ("Save Changes?", "Save Changes", "Save?", "Save"):
                 # Q14: auto-save when switching jobs or closing. Yes saves and lets the app continue/close.
                 button = _first_button(session, str(w["hwnd"]), ("Yes_Button",), ("Yes",))
@@ -3169,7 +3195,7 @@ def set_units(session: Session, units: str, display: str | None = None,
     dlg = None
     deadline = time.time() + 15
     while time.time() < deadline:
-        handle_auto_prompts(session)
+        handle_info_prompts(session)
         for w in other_windows(session):
             if find_elements(session, window_hwnd=str(w["hwnd"]), automation_id="Millimeters_RadioButton", max_results=1):
                 dlg = w
@@ -3215,11 +3241,11 @@ def set_units(session: Session, units: str, display: str | None = None,
         messages = []
         deadline = time.time() + 15
         while time.time() < deadline:
-            messages.extend(handle_auto_prompts(session))
+            messages.extend(handle_info_prompts(session))
             if not any(w.get("hwnd") == dlg.get("hwnd") for w in windows(session)):
                 break
             time.sleep(0.35)
-        messages.extend(handle_auto_prompts(session))
+        messages.extend(handle_info_prompts(session))
         closed = not any(w.get("hwnd") == dlg.get("hwnd") for w in windows(session))
         if not closed:
             raise AppError("units_dialog_timeout", "Units dialog did not close after OK",
@@ -3250,10 +3276,6 @@ def _find_admin_center_checkbox(session: Session, hwnd: str) -> dict | None:
     if not els:
         els = find_elements(session, window_hwnd=hwnd, control_type="CheckBox",
                             automation_id_contains="Admin", max_results=5)
-    if not els:
-        boxes = find_elements(session, window_hwnd=hwnd, control_type="CheckBox", max_results=10)
-        if len(boxes) == 1:
-            els = boxes
     return els[0] if els else None
 
 
@@ -3267,7 +3289,7 @@ def admin_center(session: Session, enable_admin_controls: bool | None = None) ->
     dlg = None
     deadline = time.time() + 15
     while time.time() < deadline:
-        handle_auto_prompts(session)
+        handle_info_prompts(session)
         for w in other_windows(session):
             if "Admin Center" in (w.get("title") or "") or _find_admin_center_checkbox(session, str(w["hwnd"])):
                 dlg = w
@@ -3330,7 +3352,7 @@ def admin_center(session: Session, enable_admin_controls: bool | None = None) ->
             ok_invoked = True
             deadline = time.time() + 10
             while time.time() < deadline and any(w.get("hwnd") == dlg.get("hwnd") for w in windows(session)):
-                messages.extend(handle_auto_prompts(session))
+                messages.extend(handle_info_prompts(session))
                 time.sleep(0.3)
             if any(w.get("hwnd") == dlg.get("hwnd") for w in windows(session)):
                 wreq(session, "close_window", timeout=15, window_hwnd=hwnd)
@@ -3340,7 +3362,7 @@ def admin_center(session: Session, enable_admin_controls: bool | None = None) ->
             wreq(session, "close_window", timeout=15, window_hwnd=hwnd)
             fallback_close = True
             time.sleep(0.4)
-        messages.extend(handle_auto_prompts(session))
+        messages.extend(handle_info_prompts(session))
         closed = not any(w.get("hwnd") == dlg.get("hwnd") for w in windows(session))
         notes: list[str] = []
         if toggled and not ok_invoked:

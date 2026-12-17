@@ -41,7 +41,7 @@
 | `tests/test_runner_contract.py` | runner 纯单元测试：选择边缘、stage 命名、只读清理、work-dir 安全、预热计数、summary 形状（不启动应用） |
 | `tests/e2e_saved_view.py` | Save Current View 新建视图、查重、备份与 SavedViews.xml 核对 |
 | `tests/e2e_render_guard.py` | `render_start` 离线会话返回 requires_online_session |
-| `tests/test_safety_contract.py` | 静态安全契约：禁止前台激活/注入 API、禁止休眠的 activate/switch RPC、Warning 不自动确认、ui_menu 走 visible 守卫 |
+| `tests/test_safety_contract.py` | 静态安全契约：禁止前台激活/注入 API、禁止休眠的 activate/switch RPC、Warning 不自动确认、ui_menu 走 visible 守卫、Admin Center 无单 CheckBox 回退、Units/Admin Center 只自动处理信息框 |
 | `tests/run_regression.py` | 统一隐藏会话回归入口：全新解压 stage-A/stage-B/stage-G、静态预检 + A/B/gcode、gcode 夹具预热、日志与 summary.json、WMI stray 清理 |
 
 ## 架构

@@ -52,11 +52,25 @@ def main() -> int:
     m = re.search(r"def ui_menu\(.*?\n(?:.*?\n){0,12}?    return (actions\.[^\n]+)", server, re.S)
     if not m or not m.group(1).startswith("actions.menu_command("):
         failures.append("server_impl.py: ui_menu must go through actions.menu_command for visible-session guard")
+    actions = (APP / "actions.py").read_text(encoding="utf-8")
+    if re.search(r"len\(boxes\)\s*==\s*1", actions):
+        failures.append("actions.py: admin_center must not fall back to a single-checkbox heuristic")
+    for fn in ("set_units", "admin_center"):
+        m = re.search(rf"^def {fn}\(.*?(?=^def |\Z)", actions, re.M | re.S)
+        if not m:
+            failures.append(f"actions.py: {fn} not found")
+            continue
+        body = m.group(0)
+        if "handle_auto_prompts(" in body:
+            failures.append(f"actions.py: {fn} must not auto-answer Save prompts via handle_auto_prompts")
+        if "handle_info_prompts(" not in body:
+            failures.append(f"actions.py: {fn} must dismiss informational prompts only")
     if failures:
         for f in failures:
             print("FAIL", f)
         return 1
-    print("PASS safety contract: no foreground/injection APIs, no dormant foreground RPC, Warning not auto-confirmed, ui_menu guarded")
+    print("PASS safety contract: no foreground/injection APIs, no dormant foreground RPC, Warning not auto-confirmed, "
+          "ui_menu guarded, Admin Center/Units use info-only prompts and no single-checkbox fallback")
     return 0
 
 
