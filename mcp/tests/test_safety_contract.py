@@ -36,6 +36,81 @@ def code_names(path: Path) -> set[str]:
     return names
 
 
+def behavior_failures() -> list[str]:
+    """Small pure checks for prompt/dialog behavior that regex assertions cannot prove."""
+    failures: list[str] = []
+    sys.path.insert(0, str(ROOT / "mcp"))
+    from mozaik_app import actions
+
+    sample_windows = [
+        {"hwnd": 1, "title": "Mozaik Enterprise - Job: Sample", "class": "HwndWrapper", "process": "Mozaik.exe"},
+        {"hwnd": 2, "title": "Optimize! - Run", "class": "HwndWrapper", "process": "Optimize.exe"},
+        {"hwnd": 3, "title": "", "class": "HwndWrapper", "process": "Mozaik.exe"},
+        {"hwnd": 4, "title": "Tooltip", "class": "HwndWrapper", "process": "Mozaik.exe"},
+        {"hwnd": 5, "title": "Other", "class": "Edit", "process": "notepad.exe"},
+        {"hwnd": 6, "title": "Admin Center", "class": "HwndWrapper", "process": "Mozaik.exe"},
+    ]
+    orig_windows = actions.windows
+    try:
+        actions.windows = lambda _session: sample_windows
+        hwnds = [w["hwnd"] for w in actions._dialog_candidates(object())]
+        if hwnds != [3, 6]:
+            failures.append(f"actions.py: _dialog_candidates returned {hwnds}, expected [3, 6]")
+    finally:
+        actions.windows = orig_windows
+
+    pending = ["Done.", "Success"]
+    dismissed: list[str] = []
+
+    def fake_windows(_session):
+        if not pending:
+            return []
+        return [{"hwnd": 100 + len(dismissed), "title": pending[0], "class": "HwndWrapper", "process": "Mozaik.exe"}]
+
+    def fake_dismiss(_session, win):
+        dismissed.append(win["title"])
+        pending.pop(0)
+        return True, None
+
+    orig_dismiss = actions._dismiss_info_prompt
+    try:
+        actions.windows = fake_windows
+        actions._dismiss_info_prompt = fake_dismiss
+        actions.handle_auto_prompts(object(), max_rounds=5)
+    finally:
+        actions.windows = orig_windows
+        actions._dismiss_info_prompt = orig_dismiss
+    if dismissed != ["Done.", "Success"]:
+        failures.append(f"actions.py: message-less info prompts were not all handled: {dismissed}")
+
+    warning_calls: list[str] = []
+    try:
+        actions.windows = lambda _session: [
+            {"hwnd": 200, "title": "Warning", "class": "HwndWrapper", "process": "Mozaik.exe"}
+        ]
+        actions._dismiss_info_prompt = lambda _session, win: warning_calls.append(win["title"]) or (True, None)
+        actions.handle_info_prompts(object(), max_rounds=2)
+    finally:
+        actions.windows = orig_windows
+        actions._dismiss_info_prompt = orig_dismiss
+    if warning_calls:
+        failures.append("actions.py: Warning prompt was auto-dismissed")
+
+    orig_wreq = actions.wreq
+    try:
+        for state, expected in ((0, False), (1, True), (2, False)):
+            actions.wreq = lambda _session, _method, timeout=10, _state=state, **params: {"toggle_state": _state}
+            got = actions._radio_selected(object(), "node")
+            if got is not expected:
+                failures.append(f"actions.py: _radio_selected(ToggleState={state}) returned {got}")
+        actions.wreq = lambda *args, **kwargs: {"selected": True, "toggle_state": 0}
+        if not actions._radio_selected(object(), "node"):
+            failures.append("actions.py: _radio_selected must prefer SelectionItem.selected")
+    finally:
+        actions.wreq = orig_wreq
+    return failures
+
+
 def main() -> int:
     failures: list[str] = []
     for path in sorted(APP.glob("*.py")):
@@ -75,13 +150,14 @@ def main() -> int:
     radio = re.search(r"^def _radio_selected\(.*?(?=^def |\Z)", actions, re.M | re.S)
     if not radio or "toggle == 1" not in radio.group(0):
         failures.append("actions.py: _radio_selected must treat only UIA ToggleState 1 as selected")
+    failures.extend(behavior_failures())
     if failures:
         for f in failures:
             print("FAIL", f)
         return 1
     print("PASS safety contract: no foreground/injection APIs, no dormant foreground RPC, Warning not auto-confirmed, "
           "ui_menu guarded, Admin Center/Units use info-only prompts, untitled dialog discovery, "
-          "no single-checkbox fallback, and explicit toggle-state parsing")
+          "no single-checkbox fallback, explicit toggle-state parsing, and prompt/dialog behavior checks")
     return 0
 
 
