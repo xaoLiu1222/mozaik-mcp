@@ -108,6 +108,30 @@ def behavior_failures() -> list[str]:
             failures.append("actions.py: _radio_selected must prefer SelectionItem.selected")
     finally:
         actions.wreq = orig_wreq
+    for state, expected in ((0, False), (1, True), (2, None), (None, None)):
+        got = actions._toggle_is_on({"toggle_state": state})
+        if got is not expected:
+            failures.append(f"actions.py: _toggle_is_on(ToggleState={state}) returned {got}, expected {expected}")
+
+    # _set_checkbox reads state via wreq and toggles via wreq; an Indeterminate
+    # checkbox must not be mistaken for "already checked".
+    toggled: list[str] = []
+    orig_find = actions.find_elements
+    try:
+        actions.find_elements = lambda *a, **k: [{"id": "cb"}]
+
+        def fake_wreq(_session, method, timeout=10, **params):
+            if method == "toggle":
+                toggled.append("toggle")
+            return {"toggle_state": 2}
+
+        actions.wreq = fake_wreq
+        actions._set_checkbox(object(), "hwnd", "Create_CheckBox", desired=True)
+    finally:
+        actions.find_elements = orig_find
+        actions.wreq = orig_wreq
+    if "toggle" not in toggled:
+        failures.append("actions.py: _set_checkbox must not treat Indeterminate ToggleState as already checked")
     return failures
 
 
@@ -148,8 +172,14 @@ def main() -> int:
     if not auto or "_handle_info_prompts_once(" not in auto.group(0):
         failures.append("actions.py: handle_auto_prompts must track handled info prompts independent of message text")
     radio = re.search(r"^def _radio_selected\(.*?(?=^def |\Z)", actions, re.M | re.S)
-    if not radio or "toggle == 1" not in radio.group(0):
+    toggle = re.search(r"^def _toggle_is_on\(.*?(?=^def |\Z)", actions, re.M | re.S)
+    if not radio or "_toggle_is_on(" not in radio.group(0):
         failures.append("actions.py: _radio_selected must treat only UIA ToggleState 1 as selected")
+    if not toggle or "value == 1" not in toggle.group(0) or "return None" not in toggle.group(0):
+        failures.append("actions.py: _toggle_is_on must map ToggleState 1->True, 0->False, other->None")
+    for m in re.finditer(r"bool\((?:st|state)\.get\([\"']toggle_state[\"']\)\)", actions):
+        line = actions.count("\n", 0, m.start()) + 1
+        failures.append(f"actions.py:{line}: bool(toggle_state) treats Indeterminate(2) as checked; use _toggle_is_on")
     failures.extend(behavior_failures())
     if failures:
         for f in failures:

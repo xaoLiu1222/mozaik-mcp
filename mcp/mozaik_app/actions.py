@@ -1751,8 +1751,9 @@ def _set_checkbox(session: Session, window_hwnd: str, automation_id: str, desire
         return None
     try:
         st = wreq(session, "get_state", timeout=10, node_id=els[0]["id"])
-        cur = st.get("toggle_state")
-        cur_bool = bool(cur) if isinstance(cur, int) else None
+        cur_bool = _toggle_is_on(st)
+        # Indeterminate is not "already set": issue the toggle so the caller's
+        # follow-up read decides whether the value landed.
         if cur_bool is None or cur_bool != bool(desired):
             wreq(session, "toggle", timeout=15, node_id=els[0]["id"])
             time.sleep(0.25)
@@ -2662,7 +2663,7 @@ def render_start(session: Session, view: str | None = None, backend: str = "ai",
             toggle = find_elements(session, window_hwnd=hwnd, automation_id="BackendToggle", max_results=2)
             if toggle:
                 st = wreq(session, "get_state", timeout=10, node_id=toggle[0]["id"])
-                if not st.get("toggle_state"):
+                if _toggle_is_on(st) is not True:
                     wreq(session, "toggle", timeout=15, node_id=toggle[0]["id"])
                     time.sleep(0.4)
             else:
@@ -3115,13 +3116,26 @@ def _choice_arg(value: Any, mapping: dict[str, Any], name: str, allowed: tuple[s
     return key
 
 
+def _toggle_is_on(state: dict) -> bool | None:
+    """Interpret a UIA ToggleState from get_state: 0=Off, 1=On, 2=Indeterminate.
+
+    Only On counts as checked. Indeterminate is reported as None so callers must
+    decide explicitly instead of treating it as True through bool().
+    """
+    value = state.get("toggle_state")
+    if value == 1:
+        return True
+    if value == 0:
+        return False
+    return None
+
+
 def _radio_selected(session: Session, node_id: str) -> bool:
     st = wreq(session, "get_state", timeout=10, node_id=node_id)
     if "selected" in st:
         return bool(st.get("selected"))
-    toggle = st.get("toggle_state")
     # UIA ToggleState: 0=Off, 1=On, 2=Indeterminate; only On counts as selected.
-    return isinstance(toggle, int) and toggle == 1
+    return _toggle_is_on(st) is True
 
 
 def _read_units_radios(session: Session, hwnd: str) -> dict[str, bool | None]:
@@ -3718,7 +3732,11 @@ def _read_job_manager_columns(session: Session, hwnd: str) -> dict:
         if not els:
             raise AppError("ui_unavailable", f"Job Manager column checkbox {name!r} not found")
         st = wreq(session, "get_state", timeout=10, node_id=els[0]["id"])
-        result[name] = bool(st.get("toggle_state"))
+        checked = _toggle_is_on(st)
+        if checked is None:
+            raise AppError("ui_unavailable", f"Job Manager column checkbox {name!r} has an indeterminate ToggleState",
+                           {"column": name, "toggleState": st.get("toggle_state")})
+        result[name] = checked
     return result
 
 
@@ -3762,7 +3780,10 @@ def update_settings(session: Session, *, columns: dict[str, bool]) -> dict:
         if not els:
             raise AppError("ui_unavailable", f"Job Manager column checkbox {name!r} not found")
         st = wreq(session, "get_state", timeout=10, node_id=els[0]["id"])
-        current = bool(st.get("toggle_state"))
+        current = _toggle_is_on(st)
+        if current is None:
+            raise AppError("ui_unavailable", f"Job Manager column checkbox {name!r} has an indeterminate ToggleState",
+                           {"column": name, "toggleState": st.get("toggle_state"), "backup": backup})
         if current != desired:
             wreq(session, "toggle", timeout=15, node_id=els[0]["id"])
             time.sleep(0.25)
@@ -4080,7 +4101,7 @@ def autobuild_molding(session: Session, room: str | None = None,
         if el:
             try:
                 st = wreq(session, "get_state", timeout=10, node_id=el[0]["id"])
-                used[aid] = bool(st.get("toggle_state"))
+                used[aid] = _toggle_is_on(st) is True
             except Exception:
                 used[aid] = False
     for aid, desired in selected.items():
