@@ -164,6 +164,22 @@ class StaticAndSummaryTests(unittest.TestCase):
             self.assertEqual(path.parent, rr.TEST_DIR)
             self.assertTrue(path.is_file(), path)
 
+    def test_initialize_timeout_is_longer_for_frozen_exe(self):
+        """A cold one-file exe unpacks before answering initialize (26-40s observed);
+        the 30s flat timeout failed the first e2e of two regression runs (E-075, E-077)."""
+        from mcp_test_client import McpTestClient
+        self.assertEqual(McpTestClient.INITIALIZE_TIMEOUT_PY, 30)
+        self.assertGreaterEqual(McpTestClient.INITIALIZE_TIMEOUT_EXE, 90)
+        self.assertGreater(McpTestClient.INITIALIZE_TIMEOUT_EXE, McpTestClient.INITIALIZE_TIMEOUT_PY)
+
+    def test_e2e_scratch_dirs_are_removed_on_success(self):
+        """e2e_fileops / e2e_pricing_export write outside --work-dir; they must clean up when passing."""
+        for name in ("e2e_fileops.py", "e2e_pricing_export.py"):
+            text = (rr.TEST_DIR / name).read_text(encoding="utf-8")
+            with self.subTest(script=name):
+                self.assertIn("from run_regression import remove_tree", text)
+                self.assertRegex(text, r"if ok:\s*\n\s*from run_regression import remove_tree")
+
     def test_summary_shape_and_counts(self):
         results = [
             {"group": "static", "test": "test_safety_contract.py", "ok": True, "exit": 0, "log": "s.log"},

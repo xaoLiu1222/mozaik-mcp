@@ -80,8 +80,14 @@ def main() -> int:
             except Exception as ex:
                 print("CLEANUP_CLOSE_ERROR", ex)
         client.close()
+        # Remove scratch output only on success; a failed run keeps it for diagnosis.
+        if ok:
+            from run_regression import remove_tree
+            if not remove_tree(base):
+                print("WORKDIR_CLEANUP_FAILED", base)
     print("RESULT", "PASS" if ok else "FAIL")
-    print("WORKDIR", base)
+    if not ok:
+        print("WORKDIR", base)
     return 0 if ok else 1
 
 

@@ -13,6 +13,13 @@ from pathlib import Path
 
 
 class McpTestClient:
+    # A PyInstaller one-file exe unpacks and scans itself before serving the
+    # first request; a cold first launch has been observed at 26-40s (E-075,
+    # E-077), just past a 30s initialize timeout. `python server.py` has no such
+    # step, so it keeps the tight default.
+    INITIALIZE_TIMEOUT_PY = 30
+    INITIALIZE_TIMEOUT_EXE = float(os.environ.get("MOZAIK_MCP_TEST_INITIALIZE_TIMEOUT", "120"))
+
     def __init__(self, server: str | Path | None, *, env: dict | None = None, stderr_log: str | Path | None = None,
                  protocol: str = "2024-11-05", command: list[str] | None = None, cwd: str | Path | None = None):
         self.server = str(server) if server else None
@@ -23,6 +30,7 @@ class McpTestClient:
             child_env.update({k: str(v) for k, v in env.items()})
         cmd = list(command) if command else [sys.executable, str(self.server)]
         workdir = str(cwd) if cwd else (str(Path(self.server).resolve().parent) if self.server else os.getcwd())
+        initialize_timeout = self.INITIALIZE_TIMEOUT_EXE if command else self.INITIALIZE_TIMEOUT_PY
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -40,7 +48,7 @@ class McpTestClient:
             "protocolVersion": protocol,
             "capabilities": {},
             "clientInfo": {"name": "mozaik-mcp-acceptance", "version": "1.0"},
-        }, timeout=30)
+        }, timeout=initialize_timeout)
         self._notify("notifications/initialized")
 
     def _reader(self):
