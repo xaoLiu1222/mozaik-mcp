@@ -162,7 +162,7 @@ DSH 修改后需要重载 DSH 或新开会话。`mcp-config.json` 是通用 `mcp
 
 `get_account_status`、`get_update_status`、`manage_licenses`、`account_session`、`check_for_updates`、`install_update`
 
-- `account_session(action="login"|"logout")`：**visible session only**。Help → Login to Cyncly Account / Logout of Cyncly Account；OIDC/浏览器流程是外部的，MCP 不等待；隐藏返回 requires_visible_session。
+- `account_session(action="login"|"logout")`：**visible session only**。Help → Log in to Cyncly Account / Logout of Cyncly Account；OIDC/浏览器流程是外部的，MCP 不等待；隐藏返回 requires_visible_session。
 - `check_for_updates`：**visible+online only**。Home Updates 标签 → Check for Updates；隐藏返回 requires_visible_session，离线返回 requires_online_session（本环境只验证 hidden 守卫）。
 - `install_update`：始终返回 `external_boundary`；更新安装需外部更新器、UAC 与交互桌面，MCP 不自动执行。
 - `manage_licenses`：**visible session only**。Help → Manage Licenses，等待 `License Computer` 窗口（LoadLicense_Button 等），返回脱敏控件清单与字段存在性（不读取/输出 License 内容），随后关闭窗口；隐藏会话返回 `requires_visible_session`（已冻结验证）；visible 路径尚未实机验收。

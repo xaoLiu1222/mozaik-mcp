@@ -10,6 +10,7 @@ import io
 import re
 import sys
 import tokenize
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -132,6 +133,45 @@ def behavior_failures() -> list[str]:
         actions.wreq = orig_wreq
     if "toggle" not in toggled:
         failures.append("actions.py: _set_checkbox must not treat Indeterminate ToggleState as already checked")
+
+    # account_session must invoke the actual 15.0.7.0 Help menu labels
+    # ("Log in to Cyncly Account" logged out / "Logout of Cyncly Account" logged in).
+    orig_require_main = actions._require_main
+    orig_menu_command = actions.menu_command
+    menu_calls: list[list[str]] = []
+    try:
+        actions._require_main = lambda _session: {"hwnd": 1}
+        actions.menu_command = lambda _session, path, **kw: menu_calls.append(list(path)) or {"ok": True}
+        for action, label in (("login", "Log in to Cyncly Account"), ("logout", "Logout of Cyncly Account")):
+            res = actions.account_session(types.SimpleNamespace(mode="visible"), action=action)
+            if menu_calls[-1:] != [["Help", label]]:
+                failures.append(f"actions.py: account_session({action!r}) menu path {menu_calls[-1:]} != [['Help', {label!r}]]")
+            if res.get("action") != action or res.get("menuInvoked") is not True or "note" not in res:
+                failures.append(f"actions.py: account_session({action!r}) result shape changed: {res}")
+        actions.account_session(types.SimpleNamespace(mode="visible"))
+        if menu_calls[-1:] != [["Help", "Log in to Cyncly Account"]]:
+            failures.append(f"actions.py: account_session default action path {menu_calls[-1:]} != login")
+        before = len(menu_calls)
+        try:
+            actions.account_session(types.SimpleNamespace(mode="visible"), action="switch")
+            failures.append("actions.py: account_session accepted an invalid action")
+        except actions.AppError as ex:
+            if ex.code != "invalid_argument":
+                failures.append(f"actions.py: account_session invalid action code {ex.code!r}")
+        if len(menu_calls) != before:
+            failures.append("actions.py: account_session invoked a menu item for an invalid action")
+        before = len(menu_calls)
+        try:
+            actions.account_session(types.SimpleNamespace(mode="hidden"), action="login")
+            failures.append("actions.py: account_session did not enforce requires_visible_session")
+        except actions.AppError as ex:
+            if ex.code != "requires_visible_session":
+                failures.append(f"actions.py: account_session hidden guard code {ex.code!r}")
+        if len(menu_calls) != before:
+            failures.append("actions.py: account_session invoked a menu item in a hidden session")
+    finally:
+        actions._require_main = orig_require_main
+        actions.menu_command = orig_menu_command
     return failures
 
 
@@ -187,7 +227,8 @@ def main() -> int:
         return 1
     print("PASS safety contract: no foreground/injection APIs, no dormant foreground RPC, Warning not auto-confirmed, "
           "ui_menu guarded, Admin Center/Units use info-only prompts, untitled dialog discovery, "
-          "no single-checkbox fallback, explicit toggle-state parsing, and prompt/dialog behavior checks")
+          "no single-checkbox fallback, explicit toggle-state parsing, account_session menu mapping, "
+          "and prompt/dialog behavior checks")
     return 0
 
 

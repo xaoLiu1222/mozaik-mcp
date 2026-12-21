@@ -67,7 +67,7 @@
 - Cutlist/Pricing/Settings/System：`get_settings`、`get_job_manager_settings`、`update_settings`、`get_cutlist`、`get_pricing`、`run_pricing`、`export_pricing_csv`、`get_account_status`、`get_update_status`
 - 导出（visible-only，隐藏会话返回 requires_visible_session）：`export_cutlist`、`export_html_report`、`export_dxf_sheets`、`paperless_configure`、`paperless_export`
 - License（visible-only）：`manage_licenses`
-- Account/Updates：`account_session`（visible-only）、`check_for_updates`（visible+online）、`install_update`（external_boundary）
+- Account/Updates：`account_session`（visible-only；Help → Log in to Cyncly Account / Logout of Cyncly Account）、`check_for_updates`（visible+online）、`install_update`（external_boundary）
 - Units/Admin（visible-only）：`set_units`、`admin_center`
 - Render：`render_options`、`render_history`、`render_start`（online 边界）
 - Optimize/CNC：`optimize_start`、`optimize_list_runs`、`optimize_get_run`、`gcode_start`、`cnc_list_posts`、`cnc_request_post`

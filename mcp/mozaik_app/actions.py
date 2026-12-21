@@ -2950,11 +2950,11 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
 
 
 def account_session(session: Session, action: str = "login") -> dict:
-    """Visible-only: invoke Help > Login to Cyncly Account / Logout of Cyncly Account."""
+    """Visible-only: invoke Help > Log in to Cyncly Account / Logout of Cyncly Account."""
     require_visible_for_menu(session, "account_session")
     _require_main(session)
     act = (action or "login").strip().lower()
-    label = {"login": "Login to Cyncly Account", "logout": "Logout of Cyncly Account"}.get(act)
+    label = {"login": "Log in to Cyncly Account", "logout": "Logout of Cyncly Account"}.get(act)
     if not label:
         raise AppError("invalid_argument", "action must be 'login' or 'logout'")
     menu_command(session, ["Help", label])
