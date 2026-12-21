@@ -75,7 +75,7 @@
 
 第二阶段已覆盖：`get_settings` 只读解析；GCode/AutoLabel 完整生成流（GCode Options、Squaring Cut Options、Complete；支持标签与翻转选项；post 缺失时 `post_file_missing`）；CNC post 包清单；Room Viewer Render 页打开与控件读取；RenderHistory 解析。第三阶段增加 Job 创建/复制/重命名（Home 对话框、名称校验、Done. 提示与 Home 刷新）。第四阶段增加 `move_job_to_category`/`restore_job` 与 Trash 语义的 `delete_job`（普通=移入 Trash，permanent=True=永久移除）、分类过滤、`All` 分类切换与 Home 异步加载等待。第五阶段增加 7 个只读目录工具（Room/SavedViews/模板/产品库/库清单/单条/导出盘点）；`readonly_catalog.py` 独立模块 136 项断言通过。第六阶段增加 `select_room`、`room_viewer`、`rename_room`（Room 标签选择、Room Viewer 3D/Render/Gallery、Saved View 选择、Edit Room Name + 保存核验）；`e2e_rooms.py` 在隔离 App 通过。
 
-首次启动恢复：全新包第一次 `start_session` 会等待并消费 `Invalid Date Codes` Notice；该 Notice 会导致 Mozaik 自行退出，MCP 会受控重启自有实例一次并在结果中返回 `startupRecovery`。相关实现：`actions.ensure_stable_startup`、`_drain_prompts`。
+首次启动恢复：当前分发包已预置干净的 `App\State.dat`（固定过去日期码），全新解压后首次启动不再出现 `Invalid Date Codes` Notice。`start_session` 仍保留兼容恢复逻辑：旧包或 `State.dat` 缺失/无效时，MCP 会消费 `Invalid Date Codes` Notice，在应用自行退出后受控重启自有实例一次，并在结果中返回 `startupRecovery`。相关实现：`actions.ensure_stable_startup`、`_drain_prompts`。
 
 当前边界与后续：visible-only 语义（Cutlist/HTML/DXF/Paperless/Manage Licenses/Library 编辑器/Account/Updates/Units/Admin Center）、online 渲染/登录/更新安装仍未在交互式/在线环境实机验收；`render_start` 离线返回 `requires_online_session`，`install_update` 始终 `external_boundary`。Libraries CRUD、Preferences、画布/产品编辑、undo/redo 未专用化为语义工具，当前通过编辑器入口 + `ui_*` 操作；在没有 visible 验收前不加入未经验证的语义写入。
 

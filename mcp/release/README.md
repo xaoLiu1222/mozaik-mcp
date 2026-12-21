@@ -8,7 +8,7 @@ MCP 客户端用 stdio 启动本目录的 `mozaik-mcp.exe`，不需要额外参�
 
 - 接收标准 MCP JSON-RPC（initialize / tools/list / tools/call）。
 - 收到 `start_session` 后在独立隐藏桌面 `MozaikAppMcpHidden` 中启动解锁版 Mozaik，不显示窗口、不移动鼠标、不注入全局键盘、不抢前台焦点。
-- 全新解压后的第一次启动，Mozaik 可能弹出 `Invalid Date Codes` 的 Notice；确认后应用会自行退出。MCP 会在 `start_session` 内自动消费该提示并受控重启自有实例一次，结果中的 `startupRecovery` 说明是否发生了恢复；随后会话稳定。若 240s 内仍未出现主窗口，通常是磁盘冷读变慢，预热文件或先运行 `Verify-Package.ps1`。
+- 分发包内附带干净的初始 `App\State.dat`（94 字节、固定过去日期码，无用户/机器信息），全新解压后首次启动可直接进入主窗口，不再出现 `Invalid Date Codes` Notice，也不需要二次启动。若该文件被删除/损坏，MCP 的 `start_session` 仍会自动消费 `Invalid Date Codes` 提示并受控重启自有实例一次，结果中的 `startupRecovery` 说明是否发生恢复。若 240s 内仍未出现主窗口，通常是磁盘冷读变慢，预热文件或先运行 `Verify-Package.ps1`。
 - 收到 `close_session` 或 stdio 断开时自动关闭自己启动的实例，并恢复 License/凭据/Paperless 状态。
 - 把审计元数据写入 `%LOCALAPPDATA%\MozaikMcp\logs\audit-*.jsonl`（默认保留 14 天）；破坏性操作前的备份写入 `%LOCALAPPDATA%\MozaikMcp\backups\`（默认保留 30 天且每个对象最近 20 份）。
 
@@ -224,7 +224,7 @@ DSH 修改后需要重载 DSH 或新开会话。`mcp-config.json` 是通用 `mcp
 - Room 保存视图在隔离 App 验证：`save_current_view("MCP Saved View <epoch>", room="Room 1")` 经 Save Current View 新建，SavedViews.xml 中 Room 1 视图数 8→9，新视图可读，备份生成；关闭干净。
 - Pricing run 在隔离副本验证：`run_pricing(run_name="MCP Pricing Test ...")` 创建 `New Pricing Template Run`，穿过 `Please Wait` 估算进度，收集 3 条“parts could not be placed” Notice，保存后 `Pricing.dat` 从 6 增至 7 个 run，latestRun 为新命名 run，Pricing.dat 备份已生成。
 - 只读目录在样例 App 验证：`get_rooms` 返回 Sample Kitchen 3 个房间（Order Entry/Room 1/Office）；`get_saved_views` 返回 11 条；房间模板 1+5；产品库 7 个；库计数 materials 56、material_templates 48、texture_groups 10、door_profiles 36、drawers 14、parts 53、notes 2、products 2049、inserts 29；`get_exports` 返回模板盘点。独立模块测试 136 项通过。
-- 首次启动恢复：全新包首次 `start_session` 会消费 `Invalid Date Codes` Notice，在应用自行退出后受控重启自有实例一次；结果中的 `startupRecovery` 记录恢复状态。冻结 exe 的全新解压包 `e2e_categories` 已通过（包括分类移动、Trash、restore、permanent delete）。
+- 首次启动恢复：当前包已预置干净 `App\State.dat`，首次 `start_session` 直接进入主窗口；仅当 `State.dat` 缺失/无效时才会消费 `Invalid Date Codes` Notice 并在应用自行退出后受控重启自有实例一次，结果中的 `startupRecovery` 记录恢复状态。冻结 exe 的全新解压包 `e2e_categories` 已通过（包括分类移动、Trash、restore、permanent delete）。
 - 分类/回收站流程验证：`move_job_to_category` 完成 Active→Completed→Lost→Active；`delete_job` 备份并移入 Trash；`restore_job` 从 Trash 恢复；`delete_job(permanent=true)` 从 Trash 永久删除并移除目录；`list_jobs(category=...)` 返回一致分类。测试完成后无残留进程/License。
 - 样例数据修复：分发包的 Sample Kitchen/Sample Job 房间材料模板映射和 `Data\MachineTemplates.dat` 已设置，使默认排料能选中 CNC Router 并生成图案；`Toe Skin` 未放置会作为 Notice 返回，但不阻断 Patterns 生成。
 
