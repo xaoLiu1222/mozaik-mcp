@@ -214,5 +214,167 @@ class StaticAndSummaryTests(unittest.TestCase):
             self.assertEqual(len(data["results"]), 2)
 
 
+STAGE_A = r"D:\repo\work\run\stage-A"
+STAGE_G = r"D:\repo\work\run\stage-G"
+GCODE_APP = r"D:\repo\Mozaik-copy"
+WORK_DIR = r"D:\repo\work\run"
+LOG_DIR = r"D:\repo\mcp\tests\logs\regression-20261221-000000"
+
+
+def _app(pid: int, name: str, exe: str | None) -> dict:
+    return {"ProcessId": pid, "Name": name, "ExecutablePath": exe, "CommandLine": None}
+
+
+def _shell(pid: int, name: str, command_line: str | None) -> dict:
+    return {
+        "ProcessId": pid,
+        "Name": name,
+        "ExecutablePath": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        "CommandLine": command_line,
+    }
+
+
+class ProcessOwnershipTests(unittest.TestCase):
+    def test_owned_app_requires_executable_under_run_roots(self):
+        records = [
+            _app(10, "Mozaik.exe", STAGE_A + r"\App\Mozaik.exe"),
+            _app(11, "Optimize.exe", STAGE_A.upper() + r"\APP\OPTIMIZE.EXE"),
+            _app(12, "Mozaik.exe", "d:/repo/work/run/stage-a/App/Mozaik.exe"),
+            _app(13, "Optimize.exe", GCODE_APP + r"\Optimize.exe"),
+            _app(20, "Mozaik.exe", r"D:\repo\work\run\stage-A2\App\Mozaik.exe"),
+            _app(21, "Mozaik.exe", r"C:\Mozaik\Mozaik.exe"),
+            _app(22, "Optimize.exe", r"D:\repo\work\run\other\Optimize.exe"),
+            _app(23, "Mozaik.exe", None),
+        ]
+        snap = rr.classify_processes(records, [STAGE_A, GCODE_APP], [STAGE_A, WORK_DIR])
+        self.assertEqual([p["ProcessId"] for p in snap["ownedApps"]], [10, 11, 12, 13])
+        self.assertEqual([p["ProcessId"] for p in snap["unrelatedApps"]], [20, 21, 22, 23])
+        self.assertEqual(rr.owned_stray_count(snap), 4)
+        self.assertEqual(rr.skipped_unrelated_count(snap), 4)
+
+    def test_launcher_requires_script_and_run_bound_path(self):
+        quoted = (r'powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File '
+                  r'"D:\repo\work\run\stage-A\Start-Mozaik-Unlocked.ps1" '
+                  r'-AppDir "D:\repo\work\run\stage-A\App" -Offline')
+        records = [
+            _shell(30, "powershell.exe", quoted),
+            _shell(31, "pwsh.exe", quoted.replace("powershell.exe", "pwsh.exe")),
+            _shell(32, "PowerShell.EXE",
+                   r"powershell -File D:/repo/work/run/stage-G/Start-Mozaik-Unlocked.ps1 -AppDir D:/repo/Mozaik-copy"),
+            _shell(33, "powershell.exe",
+                   r'powershell.exe -File "C:\Users\me\MozaikUnlock\Start-Mozaik-Unlocked.ps1" -Offline'),
+            _shell(34, "powershell.exe",
+                   r'powershell.exe -File "D:\repo\work\run2\stage-A2\Start-Mozaik-Unlocked.ps1"'),
+            _shell(38, "powershell.exe",
+                   r'powershell.exe -File "C:\Other\Start-Mozaik-Unlocked.ps1" '
+                   r'-LogDir "D:\repo\mcp\tests\logs\regression-20261221-000000-old"'),
+            _shell(35, "powershell.exe", r'powershell.exe -Command "cd D:\repo\work\run\stage-A; Get-Process"'),
+            _shell(36, "powershell.exe", None),
+            _shell(37, "pwsh.exe",
+                   r'pwsh.exe -File "C:\Other\Start-Mozaik-Unlocked.ps1" '
+                   r'-LogDir "D:\repo\mcp\tests\logs\regression-20261221-000000"'),
+        ]
+        roots = [STAGE_A, STAGE_G, GCODE_APP, WORK_DIR, LOG_DIR]
+        snap = rr.classify_processes(records, [STAGE_A, STAGE_G, GCODE_APP], roots)
+        self.assertEqual([p["ProcessId"] for p in snap["ownedLaunchers"]], [30, 31, 32, 37])
+        self.assertEqual([p["ProcessId"] for p in snap["unrelatedLaunchers"]], [33, 34, 38])
+        self.assertEqual([p["ProcessId"] for p in snap["other"]], [35, 36])
+        self.assertEqual(snap["ownedApps"], [])
+
+    def test_stage_roots_are_scoped_to_selected_groups(self):
+        self.assertEqual(rr.stage_dirs_for({"e2e_catalog"}), ["stage-A"])
+        self.assertEqual(rr.stage_dirs_for({"e2e_gcode"}), ["stage-G"])
+        self.assertEqual(rr.stage_dirs_for({"e2e_catalog", "e2e_gcode"}), ["stage-A"])
+        self.assertEqual(rr.stage_dirs_for({"e2e_jobs", "e2e_gcode"}), ["stage-B", "stage-G"])
+
+        wd = Path(WORK_DIR)
+        self.assertEqual(rr.owned_app_roots_for(wd, {"e2e_catalog"}, Path(GCODE_APP)), [wd / "stage-A"])
+        roots = rr.owned_app_roots_for(wd, {"e2e_gcode"}, Path(GCODE_APP))
+        self.assertEqual(roots, [wd / "stage-G", Path(GCODE_APP)])
+        self.assertEqual(
+            rr.launcher_roots_for(wd, Path(LOG_DIR), roots),
+            [wd / "stage-G", Path(GCODE_APP), wd, Path(LOG_DIR)],
+        )
+
+    def test_inspect_owned_processes_handles_records_and_query_failure(self):
+        records = [
+            _app(10, "Mozaik.exe", STAGE_A + r"\App\Mozaik.exe"),
+            _app(20, "Mozaik.exe", r"C:\Mozaik\Mozaik.exe"),
+            _shell(30, "powershell.exe",
+                   r'powershell.exe -File "D:\repo\work\run\stage-A\Start-Mozaik-Unlocked.ps1" -Offline'),
+            _shell(31, "powershell.exe",
+                   r'powershell.exe -File "C:\Users\me\MozaikUnlock\Start-Mozaik-Unlocked.ps1"'),
+        ]
+        with mock.patch.object(rr, "query_process_records", return_value=records):
+            snap = rr.inspect_owned_processes([STAGE_A], [STAGE_A, WORK_DIR])
+        self.assertEqual(rr.owned_stray_count(snap), 2)
+        self.assertEqual(rr.skipped_unrelated_count(snap), 2)
+        with mock.patch.object(rr, "query_process_records", return_value=None):
+            self.assertIsNone(rr.inspect_owned_processes([STAGE_A], [STAGE_A, WORK_DIR]))
+
+    def test_query_process_records_parses_json_shapes(self):
+        record = _app(10, "Mozaik.exe", STAGE_A + r"\App\Mozaik.exe")
+        cases = [
+            (mock.Mock(returncode=0, stdout=json.dumps(record)), [record]),
+            (mock.Mock(returncode=0, stdout=json.dumps([record, record])), [record, record]),
+            (mock.Mock(returncode=0, stdout=""), []),
+            (mock.Mock(returncode=0, stdout="null"), []),
+            (mock.Mock(returncode=0, stdout="not json"), None),
+            (mock.Mock(returncode=1, stdout="boom"), None),
+        ]
+        for result, expected in cases:
+            with self.subTest(stdout=result.stdout, rc=result.returncode):
+                with mock.patch.object(rr, "_powershell", return_value=result):
+                    self.assertEqual(rr.query_process_records(), expected)
+
+    def test_kill_stray_apps_targets_only_owned_pids(self):
+        owned_app = _app(10, "Mozaik.exe", STAGE_A + r"\App\Mozaik.exe")
+        owned_launcher = _shell(30, "powershell.exe",
+                                r'powershell.exe -File "D:\repo\work\run\stage-A\Start-Mozaik-Unlocked.ps1"')
+        user_app = _app(20, "Mozaik.exe", r"C:\Mozaik\Mozaik.exe")
+        first = rr.classify_processes([owned_app, user_app, owned_launcher], [STAGE_A], [STAGE_A, WORK_DIR])
+        second = rr.classify_processes([owned_launcher], [STAGE_A], [STAGE_A, WORK_DIR])
+        with mock.patch.object(rr, "inspect_owned_processes", side_effect=[first, second]), \
+             mock.patch.object(rr, "terminate_process_records") as terminate, \
+             mock.patch.object(rr.time, "sleep"):
+            rr.kill_stray_apps([STAGE_A], [STAGE_A, WORK_DIR], wait_sec=0)
+        self.assertEqual(terminate.call_args_list, [mock.call([owned_app]), mock.call([owned_launcher])])
+        terminated_pids = [p["ProcessId"] for call in terminate.call_args_list for p in call.args[0]]
+        self.assertNotIn(20, terminated_pids)
+
+    def test_unrelated_processes_are_skipped_and_owned_strays_fail(self):
+        user_app = _app(20, "Mozaik.exe", r"C:\Mozaik\Mozaik.exe")
+        owned_app = _app(10, "Mozaik.exe", STAGE_A + r"\App\Mozaik.exe")
+        only_unrelated = rr.classify_processes([user_app], [STAGE_A], [STAGE_A, WORK_DIR])
+        out = io.StringIO()
+        with mock.patch.object(rr, "inspect_owned_processes", return_value=only_unrelated), \
+             contextlib.redirect_stdout(out):
+            err = rr.check_stray_after_test("e2e_catalog", [STAGE_A], [STAGE_A, WORK_DIR], cleanup=False)
+        self.assertIsNone(err)
+        self.assertIn("skipped 1 unrelated", out.getvalue())
+
+        with_owned = rr.classify_processes([owned_app, user_app], [STAGE_A], [STAGE_A, WORK_DIR])
+        out = io.StringIO()
+        with mock.patch.object(rr, "inspect_owned_processes", return_value=with_owned), \
+             contextlib.redirect_stdout(out):
+            err = rr.check_stray_after_test("e2e_catalog", [STAGE_A], [STAGE_A, WORK_DIR], cleanup=False)
+        self.assertEqual(err, "stray Mozaik/Optimize processes after e2e_catalog: 1")
+        self.assertIn("skipped 1 unrelated", out.getvalue())
+
+        out = io.StringIO()
+        with mock.patch.object(rr, "inspect_owned_processes", side_effect=[with_owned, only_unrelated]), \
+             mock.patch.object(rr, "kill_stray_apps") as kill, \
+             contextlib.redirect_stdout(out):
+            err = rr.check_stray_after_test("e2e_catalog", [STAGE_A], [STAGE_A, WORK_DIR], cleanup=True)
+        self.assertIsNone(err)
+        kill.assert_called_once_with([STAGE_A], [STAGE_A, WORK_DIR])
+
+    def test_runner_has_no_global_name_based_cleanup(self):
+        text = (rr.TEST_DIR / "run_regression.py").read_text(encoding="utf-8")
+        self.assertIn("def classify_processes(", text)
+        self.assertNotIn("Get-Process Mozaik,Optimize", text)
+        self.assertNotIn("Where-Object { $_.Name -in $appNames }", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

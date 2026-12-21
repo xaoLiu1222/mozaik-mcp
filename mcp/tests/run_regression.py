@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -51,26 +52,17 @@ KNOWN_TESTS = tuple(test for group in GROUP_ORDER for test in GROUPS[group])
 STATIC_TESTS = ("test_safety_contract", "test_restart_retry", "test_readonly_catalog")
 KEY_LINE = re.compile(r"^(RESULT|TOOLS|START|.*_E2E_ERROR)")
 
-KILL_STRAY_PS = r"""
-$ErrorActionPreference = 'SilentlyContinue'
-function Stop-TestProcesses($procs) {
-    foreach ($p in $procs) {
-        try { Invoke-CimMethod -InputObject $p -MethodName Terminate -ErrorAction Stop | Out-Null } catch {}
-    }
-}
-$appNames = @('Mozaik.exe', 'Optimize.exe')
-$apps = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in $appNames })
-Stop-TestProcesses $apps
-Start-Sleep -Seconds 2
-$left = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in $appNames })
-if ($left.Count -gt 0) {
-    $launcherPattern = '-File\s+(?:"[^"]*Start-Mozaik-Unlocked\.ps1"|\S*Start-Mozaik-Unlocked\.ps1)(\s|$)'
-    $launchers = @(Get-CimInstance Win32_Process | Where-Object {
-        $_.Name -eq 'powershell.exe' -and $_.CommandLine -match $launcherPattern
-    })
-    Stop-TestProcesses $launchers
-    Start-Sleep -Seconds 2
-}
+APP_PROCESS_NAMES = frozenset({"mozaik.exe", "optimize.exe"})
+LAUNCHER_PROCESS_NAMES = frozenset({"powershell.exe", "pwsh.exe"})
+LAUNCHER_CMD_RE = re.compile(
+    r"-File\s+(?:\"[^\"]*Start-Mozaik-Unlocked\.ps1\"|'[^']*Start-Mozaik-Unlocked\.ps1'|\S*Start-Mozaik-Unlocked\.ps1)(?=\s|$)",
+    re.IGNORECASE,
+)
+QUERY_PROCESSES_PS = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$procs = @(Get-CimInstance Win32_Process -Filter "Name='Mozaik.exe' OR Name='Optimize.exe' OR Name='powershell.exe' OR Name='pwsh.exe'" |
+    Select-Object ProcessId, Name, ExecutablePath, CommandLine)
+ConvertTo-Json -InputObject $procs -Compress -Depth 3
 """
 
 
@@ -128,6 +120,186 @@ def stage_name_for(group: str, existing_stages: set[str]) -> str:
     return STAGE_DIRS[group]
 
 
+def stage_dirs_for(selected: set[str]) -> list[str]:
+    """Stage directories this run will extract or reuse, in canonical order."""
+    stages: list[str] = []
+    seen: set[str] = set()
+    for group in GROUP_ORDER:
+        if not any(test in selected for test in GROUPS[group]):
+            continue
+        name = stage_name_for(group, seen)
+        if name not in seen:
+            seen.add(name)
+            stages.append(name)
+    return stages
+
+
+def owned_app_roots_for(work_dir: Path, selected: set[str],
+                        gcode_app_dir: Path | None) -> list[Path]:
+    """App roots whose Mozaik.exe/Optimize.exe processes belong to this run."""
+    roots = [Path(work_dir) / name for name in stage_dirs_for(selected)]
+    if "e2e_gcode" in selected and gcode_app_dir is not None:
+        roots.append(Path(gcode_app_dir))
+    return roots
+
+
+def launcher_roots_for(work_dir: Path, log_dir: Path, app_roots: list[Path]) -> list[Path]:
+    """Paths that tie a Start-Mozaik-Unlocked.ps1 launcher command line to this run."""
+    roots = list(app_roots)
+    for extra in (Path(work_dir), Path(log_dir)):
+        if extra not in roots:
+            roots.append(extra)
+    return roots
+
+
+def _norm_win_path(value: object) -> str:
+    text = _as_text(value).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1]
+    if not text:
+        return ""
+    return ntpath.normpath(text.replace("/", "\\")).rstrip("\\").lower()
+
+
+def path_within(path: object, root: object) -> bool:
+    """True when path is root or a descendant (case-insensitive, directory boundary)."""
+    p = _norm_win_path(path)
+    r = _norm_win_path(root)
+    if not p or not r:
+        return False
+    return p == r or p.startswith(r + "\\")
+
+
+def commandline_mentions_path(command_line: object, root: object) -> bool:
+    """True when a command line contains root as a whole path prefix."""
+    cmd = _as_text(command_line).replace("/", "\\").lower()
+    r = _norm_win_path(root)
+    if not cmd or not r:
+        return False
+    start = 0
+    while True:
+        idx = cmd.find(r, start)
+        if idx < 0:
+            return False
+        before = cmd[idx - 1] if idx > 0 else ""
+        after = cmd[idx + len(r)] if idx + len(r) < len(cmd) else ""
+        if before in ("", " ", "\t", '"', "'", "=", ":", ";") and after in ("", "\\", '"', "'", " ", "\t"):
+            return True
+        start = idx + 1
+
+
+def _record_field(record: object, name: str) -> object:
+    if not isinstance(record, dict):
+        return None
+    for key, value in record.items():
+        if str(key).lower() == name.lower():
+            return value
+    return None
+
+
+def _process_name(record: object) -> str:
+    name = _as_text(_record_field(record, "Name")).strip()
+    if not name:
+        name = _as_text(_record_field(record, "ExecutablePath")).strip()
+    name = ntpath.basename(name.replace("/", "\\"))
+    return name.lower()
+
+
+def classify_processes(processes: list[dict] | None, owned_app_roots: list[Path],
+                       launcher_roots: list[Path] | None = None) -> dict[str, list[dict]]:
+    """Split process records into runner-owned strays and unrelated processes.
+
+    Application processes (Mozaik.exe/Optimize.exe) are owned only when their
+    ExecutablePath lies under one of owned_app_roots. Launchers are
+    powershell.exe/pwsh.exe processes running Start-Mozaik-Unlocked.ps1 whose
+    command line also mentions one of launcher_roots (defaults to the app
+    roots). Everything else is returned as unrelated/other and never killed.
+    """
+    app_roots = list(owned_app_roots or [])
+    l_roots = list(launcher_roots if launcher_roots is not None else app_roots)
+    result: dict[str, list[dict]] = {
+        "ownedApps": [], "ownedLaunchers": [],
+        "unrelatedApps": [], "unrelatedLaunchers": [], "other": [],
+    }
+    for record in processes or []:
+        name = _process_name(record)
+        if name in APP_PROCESS_NAMES:
+            exe = _record_field(record, "ExecutablePath")
+            if any(path_within(exe, root) for root in app_roots):
+                result["ownedApps"].append(record)
+            else:
+                result["unrelatedApps"].append(record)
+        elif name in LAUNCHER_PROCESS_NAMES:
+            cmd = _as_text(_record_field(record, "CommandLine"))
+            if cmd and LAUNCHER_CMD_RE.search(cmd):
+                if any(commandline_mentions_path(cmd, root) for root in l_roots):
+                    result["ownedLaunchers"].append(record)
+                else:
+                    result["unrelatedLaunchers"].append(record)
+            else:
+                result["other"].append(record)
+        else:
+            result["other"].append(record)
+    return result
+
+
+def owned_stray_count(snapshot: dict[str, list[dict]]) -> int:
+    return len(snapshot["ownedApps"]) + len(snapshot["ownedLaunchers"])
+
+
+def skipped_unrelated_count(snapshot: dict[str, list[dict]]) -> int:
+    return len(snapshot["unrelatedApps"]) + len(snapshot["unrelatedLaunchers"])
+
+
+def query_process_records() -> list[dict] | None:
+    r = _powershell(QUERY_PROCESSES_PS)
+    if r.returncode != 0:
+        return None
+    text = (r.stdout or "").strip().lstrip("\ufeff")
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if data is None:
+        return []
+    if isinstance(data, dict):
+        return [data]
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    return None
+
+
+def inspect_owned_processes(owned_app_roots: list[Path],
+                            launcher_roots: list[Path]) -> dict[str, list[dict]] | None:
+    records = query_process_records()
+    if records is None:
+        return None
+    return classify_processes(records, owned_app_roots, launcher_roots)
+
+
+def _pid(record: object) -> int | None:
+    try:
+        return int(_record_field(record, "ProcessId"))
+    except (TypeError, ValueError):
+        return None
+
+
+def terminate_process_records(records: list[dict]) -> None:
+    pids = [pid for pid in (_pid(r) for r in records) if pid is not None]
+    if not pids:
+        return
+    pid_list = ",".join(str(pid) for pid in pids)
+    script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        f"foreach ($procId in @({pid_list})) {{"
+        ' Get-CimInstance Win32_Process -Filter "ProcessId=$procId" |'
+        " Invoke-CimMethod -MethodName Terminate | Out-Null }"
+    )
+    _powershell(script)
+
+
 def validate_work_dir(work_dir: Path, protected_root: Path = ROOT) -> str | None:
     """Return an error when --work-dir could clobber user/repo paths."""
     wd = Path(work_dir).resolve()
@@ -150,25 +322,58 @@ def static_test_paths() -> list[Path]:
     return [TEST_DIR / f"{name}.py" for name in STATIC_TESTS]
 
 
-def stray_app_count() -> int | None:
-    r = _powershell("(Get-Process Mozaik,Optimize -ErrorAction SilentlyContinue | Measure-Object).Count")
-    if r.returncode != 0:
-        return None
-    try:
-        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
-        return int(lines[-1]) if lines else 0
-    except Exception:
-        return None
+def kill_stray_apps(owned_app_roots: list[Path], launcher_roots: list[Path],
+                    wait_sec: float = 2.0) -> None:
+    """Terminate stray processes owned by this run; a hung Mozaik may need WMI.
 
-
-def kill_stray_apps() -> None:
-    """Terminate stray test apps; a hung Mozaik process may need WMI termination.
-
-    Only Mozaik.exe/Optimize.exe are targeted, plus (only while one of those
-    remains) powershell.exe launchers running Start-Mozaik-Unlocked.ps1.
+    Owned apps are terminated first so owned launchers can finish restoring
+    License/credentials on their own; owned launchers still alive after the
+    wait are terminated next. Unrelated user processes are never touched.
     """
-    _powershell(KILL_STRAY_PS)
-    time.sleep(1)
+    snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
+    if snapshot is None:
+        return
+    if snapshot["ownedApps"]:
+        terminate_process_records(snapshot["ownedApps"])
+        time.sleep(wait_sec)
+        snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
+        if snapshot is None:
+            return
+    if snapshot["ownedLaunchers"]:
+        terminate_process_records(snapshot["ownedLaunchers"])
+        time.sleep(wait_sec)
+
+
+def check_stray_after_test(test: str, owned_app_roots: list[Path], launcher_roots: list[Path],
+                           cleanup: bool) -> str | None:
+    """Report and optionally clean runner-owned strays after one test.
+
+    Returns an error message when owned strays remain; unrelated user
+    Mozaik/Optimize processes are only reported as skipped.
+    """
+    snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
+    if snapshot is None:
+        print(f"[{test}] warning: could not query running Mozaik/Optimize processes")
+        return None
+    skipped = skipped_unrelated_count(snapshot)
+    if skipped:
+        print(f"[{test}] skipped {skipped} unrelated Mozaik/Optimize/launcher process(es) not owned by this run")
+    stray = owned_stray_count(snapshot)
+    if not stray:
+        return None
+    print(f"[{test}] stray test processes owned by this run: {stray}")
+    if cleanup:
+        kill_stray_apps(owned_app_roots, launcher_roots)
+        snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
+        if snapshot is None:
+            print(f"[{test}] warning: could not query running processes after cleanup")
+            return None
+        stray = owned_stray_count(snapshot)
+    if stray:
+        error = f"stray Mozaik/Optimize processes after {test}: {stray}"
+        print(f"[{test}] {error}")
+        return error
+    return None
 
 
 def remove_tree(path: Path) -> bool:
@@ -356,7 +561,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gcode-app-dir", type=Path, default=ROOT / "Mozaik-copy",
                     help="App fixture for e2e_gcode (needs test .pop/.AL in Data\\CNC\\Posts)")
     ap.add_argument("--work-dir", type=Path, default=None)
-    ap.add_argument("--cleanup-stray", action="store_true", help="kill stray Mozaik/Optimize processes between tests")
+    ap.add_argument("--cleanup-stray", action="store_true",
+                    help="kill stray Mozaik/Optimize/launcher processes owned by this run's stages")
     ap.add_argument("--keep-stages", action="store_true")
     args = ap.parse_args(argv)
 
@@ -389,23 +595,32 @@ def main(argv: list[str] | None = None) -> int:
     if work_error:
         print(work_error)
         return 2
-
-    stray = stray_app_count()
-    if stray:
-        if args.cleanup_stray:
-            print(f"stray Mozaik/Optimize processes: {stray}; cleaning up")
-            kill_stray_apps()
-            stray = stray_app_count()
-            if stray:
-                print(f"stray Mozaik/Optimize processes remain after cleanup: {stray}")
-                return 2
-        else:
-            print(f"stray Mozaik/Optimize processes: {stray}; close them or pass --cleanup-stray")
-            return 2
-    elif stray is None:
-        print("warning: could not query running Mozaik/Optimize processes")
-
     log_dir = TEST_DIR / "logs" / f"regression-{stamp}"
+    owned_app_roots = owned_app_roots_for(work_dir, selected_set, gcode_app_dir)
+    launcher_roots = launcher_roots_for(work_dir, log_dir, owned_app_roots)
+
+    snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
+    if snapshot is None:
+        print("warning: could not query running Mozaik/Optimize processes")
+    else:
+        skipped = skipped_unrelated_count(snapshot)
+        if skipped:
+            print(f"skipped {skipped} unrelated Mozaik/Optimize/launcher process(es) not owned by this run")
+        stray = owned_stray_count(snapshot)
+        if stray:
+            if args.cleanup_stray:
+                print(f"stray test processes owned by this run: {stray}; cleaning up")
+                kill_stray_apps(owned_app_roots, launcher_roots)
+                snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
+                if snapshot is None:
+                    print("warning: could not query running Mozaik/Optimize processes after cleanup")
+                elif owned_stray_count(snapshot):
+                    print(f"stray test processes remain after cleanup: {owned_stray_count(snapshot)}")
+                    return 2
+            else:
+                print(f"stray test processes owned by this run: {stray}; close them or pass --cleanup-stray")
+                return 2
+
     log_dir.mkdir(parents=True, exist_ok=True)
 
     results, static_ok = run_static_checks(log_dir)
@@ -445,17 +660,11 @@ def main(argv: list[str] | None = None) -> int:
                                 "exit": code, "log": str(log_path)})
                 ok = ok and ok_test
                 time.sleep(1.0)
-                stray = stray_app_count()
-                if stray:
-                    print(f"[{test}] stray Mozaik/Optimize processes: {stray}")
-                    if args.cleanup_stray:
-                        kill_stray_apps()
-                        stray = stray_app_count()
-                    if stray:
-                        error = f"stray Mozaik/Optimize processes after {test}: {stray}"
-                        print(f"[{test}] {error}")
-                        ok = False
-                        raise RuntimeError(error)
+                stray_error = check_stray_after_test(test, owned_app_roots, launcher_roots, args.cleanup_stray)
+                if stray_error:
+                    error = stray_error
+                    ok = False
+                    raise RuntimeError(error)
     except Exception as ex:
         if error is None:
             error = f"{type(ex).__name__}: {ex}"

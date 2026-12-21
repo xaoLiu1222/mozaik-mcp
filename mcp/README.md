@@ -38,11 +38,11 @@
 | `tests/e2e_clear_room.py` | Room Clear 对话框清除 moldings、备份、保存与 counts 核对 |
 | `tests/e2e_visible_exports.py` | visible-only 导出/编辑器/账户/更新工具在隐藏会话返回 requires_visible_session；install_update 返回 external_boundary |
 | `tests/e2e_visible_settings.py` | visible-only `set_units` / `admin_center` 在隐藏会话返回 requires_visible_session |
-| `tests/test_runner_contract.py` | runner 纯单元测试：选择边缘、stage 命名、只读清理、work-dir 安全、预热计数、summary 形状（不启动应用） |
+| `tests/test_runner_contract.py` | runner 纯单元测试：选择边缘、stage 命名、只读清理、work-dir 安全、预热计数、summary 形状、stray 进程归属（stage/gcode 路径与 launcher 命令行匹配）（不启动应用） |
 | `tests/e2e_saved_view.py` | Save Current View 新建视图、查重、备份与 SavedViews.xml 核对 |
 | `tests/e2e_render_guard.py` | `render_start` 离线会话返回 requires_online_session |
 | `tests/test_safety_contract.py` | 静态安全契约 + 提示/对话框行为纯测试：禁止前台激活/注入 API、禁止休眠的 activate/switch RPC、Warning 不自动确认、ui_menu 走 visible 守卫、Admin Center 无单 CheckBox 回退、Units/Admin Center 只自动处理信息框、空标题窗口按控件 ID 发现、ToggleState 全部经 `_toggle_is_on` 解析（禁止 `bool(toggle_state)`）；纯测试覆盖空标题候选、无消息文本提示连续处理、Warning 不自动关闭、ToggleState 三态与 Indeterminate 复选框仍触发 toggle |
-| `tests/run_regression.py` | 统一隐藏会话回归入口：全新解压 stage-A/stage-B/stage-G、静态预检 + A/B/gcode、gcode 夹具预热、日志与 summary.json、WMI stray 清理 |
+| `tests/run_regression.py` | 统一隐藏会话回归入口：全新解压 stage-A/stage-B/stage-G、静态预检 + A/B/gcode、gcode 夹具预热、日志与 summary.json、仅针对本次 stage/gcode 夹具归属进程的 WMI stray 清理 |
 
 ## 架构
 
@@ -119,14 +119,14 @@ python .\mcp\tests\run_regression.py --tests e2e_gcode --gcode-app-dir Mozaik-co
 python .\mcp\tests\run_regression.py --exe D:\build\mozaik-mcp.exe --groups A,B
 ```
 
-runner 会把每项测试日志与 `summary.json` 写入 `mcp\tests\logs\regression-<stamp>\`；成功时删除临时 stage，失败时保留。`--cleanup-stray` 仅在显式传入时清理 Mozaik/Optimize 残留进程。
+runner 会把每项测试日志与 `summary.json` 写入 `mcp\tests\logs\regression-<stamp>\`；成功时删除临时 stage，失败时保留。stray 统计与 `--cleanup-stray` 仅针对本次 run 拥有的进程：`ExecutablePath` 位于本次 stage（或 `gcode_app_dir`）下的 `Mozaik.exe`/`Optimize.exe`，以及命令行含本次 stage/work-dir/日志目录并运行 `Start-Mozaik-Unlocked.ps1` 的 `powershell.exe`/`pwsh.exe`。用户/系统里无关的 Mozaik/Optimize 进程只打印跳过说明，不计为 stray、不会被终止；`--cleanup-stray` 仅在显式传入时清理归属本次测试的残留。
 
 ## 已知技术边界
 
 - 隐藏桌面无法打开原生 WPF 菜单；需要 `File`/`Libraries`/`Tools`/`Help` 的操作在隐藏会话返回 `requires_visible_session`。DXF 导出菜单因此当前只能在可见会话调用。
 - `PrintWindow`/`WM_PRINT` 对隐藏桌面的 WPF/D3D 窗口返回空白或纯色图；`get_screenshot` 此时返回 `screenshot_unavailable`，不会返回伪造图片。可见会话可正常截图。
 - 隐藏会话的保存通过关闭窗口触发 `Save Changes?` → Yes 再重新启动并重开任务实现（原生 File > Save 菜单不可用）。
-- 偶发关闭时 `Mozaik.exe` 会挂起为僵尸进程（`HasExited=True` 但仍残留；`Stop-Process`/`taskkill` 无效）。启动器现改为轮询 `HasExited` 并对残留 PID 发送 WMI `Terminate`，`finally` 中 License/凭据/Paperless 恢复分步容错；runner 的 `--cleanup-stray` 也会清理残留进程/launcher。测试后仍应检查进程与 License/CredTool 基线。
+- 偶发关闭时 `Mozaik.exe` 会挂起为僵尸进程（`HasExited=True` 但仍残留；`Stop-Process`/`taskkill` 无效）。启动器现改为轮询 `HasExited` 并对残留 PID 发送 WMI `Terminate`，`finally` 中 License/凭据/Paperless 恢复分步容错；runner 的 `--cleanup-stray` 也会清理归属本次 stage/gcode 夹具的残留进程与绑定本次路径的 launcher。测试后仍应检查进程与 License/CredTool 基线。
 - `e2e_gcode` 在冷盘启动时可能超过 240s 启动超时并显示未命名窗口；`run_regression.py` 会在 gcode 前按 8KB 预读 App 目录全部文件，避免把冷读误判为启动失败。
 - `ui_input` 只发送目标窗口消息（`PostMessage`/`SendMessage`），不使用 `SendInput`，默认不抢焦点；复杂画布/3D 操作可能需要显式可见会话。
 - `attach_session` 要求用户已打开可见 Mozaik；附加会话的 `save_job` 依赖原生菜单，当前未在可见桌面自动化测试中复验。
