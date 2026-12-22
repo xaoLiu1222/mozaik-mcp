@@ -293,8 +293,74 @@ class ProcessOwnershipTests(unittest.TestCase):
         self.assertEqual(roots, [wd / "stage-G", Path(GCODE_APP)])
         self.assertEqual(
             rr.launcher_roots_for(wd, Path(LOG_DIR), roots),
-            [wd / "stage-G", Path(GCODE_APP), wd, Path(LOG_DIR)],
+            [wd / "stage-G", Path(GCODE_APP), Path(LOG_DIR)],
         )
+
+    def test_work_dir_is_not_a_launcher_root(self):
+        """A user launcher only needs one argument mentioning the work_dir to be
+        misclassified; the stage/gcode/log roots already identify our own."""
+        wd = Path(WORK_DIR)
+        roots = [wd / "stage-A"]
+        self.assertNotIn(wd, rr.launcher_roots_for(wd, Path(LOG_DIR), roots))
+        for cmd in (
+            r'powershell.exe -File "C:\Other\Start-Mozaik-Unlocked.ps1" -AppDir "D:\repo\work\run\\"',
+            r'powershell.exe -File "C:\Other\Start-Mozaik-Unlocked.ps1" -LogDir C:\Other -Distribution "D:\repo\work\run"',
+            r'powershell.exe -File "C:\Other\Start-Mozaik-Unlocked.ps1" -AppDir "D:\repo\work\run\STAGE-A~1\App"',
+        ):
+            with self.subTest(cmd=cmd):
+                snap = rr.classify_processes([_shell(1, "powershell.exe", cmd)], roots,
+                                             rr.launcher_roots_for(wd, Path(LOG_DIR), roots))
+                self.assertEqual(snap["ownedLaunchers"], [])
+                self.assertEqual(len(snap["unrelatedLaunchers"]), 1)
+
+    def test_gcode_app_dir_must_not_be_a_broad_root(self):
+        wd = Path(WORK_DIR)
+        with self.assertRaises(ValueError):
+            rr.owned_app_roots_for(wd, {"e2e_gcode"}, Path(wd.anchor))
+        with self.assertRaises(ValueError):
+            rr.owned_app_roots_for(wd, {"e2e_gcode"}, wd.parent)
+        self.assertEqual(rr.owned_app_roots_for(wd, {"e2e_gcode"}, Path(GCODE_APP)),
+                         [wd / "stage-G", Path(GCODE_APP)])
+
+    def test_unverifiable_stray_check_is_an_error(self):
+        """A stray check that cannot run must not read as a pass (code-standards 1.3 / 2)."""
+        roots = [STAGE_A]
+        with mock.patch.object(rr, "inspect_owned_processes", return_value=None):
+            err = rr.check_stray_after_test("e2e_catalog", roots, roots, cleanup=False)
+            self.assertIn("stray check unverified", err)
+            self.assertFalse(rr.kill_stray_apps(roots, roots))
+        clean = rr.classify_processes([], roots, roots)
+        with mock.patch.object(rr, "inspect_owned_processes", return_value=clean):
+            self.assertTrue(rr.kill_stray_apps(roots, roots, wait_sec=0))
+        owned = rr.classify_processes([_app(10, "Mozaik.exe", STAGE_A + r"\App\Mozaik.exe")], roots, roots)
+        with mock.patch.object(rr, "inspect_owned_processes", side_effect=[owned, None]), \
+             mock.patch.object(rr, "terminate_process_records"), mock.patch.object(rr.time, "sleep"):
+            self.assertFalse(rr.kill_stray_apps(roots, roots, wait_sec=0))
+        with mock.patch.object(rr, "inspect_owned_processes", side_effect=[owned, clean]), \
+             mock.patch.object(rr, "kill_stray_apps", return_value=False):
+            err = rr.check_stray_after_test("e2e_catalog", roots, roots, cleanup=True)
+            self.assertIn("stray check unverified", err)
+
+    def test_process_query_fails_loudly(self):
+        """Get-CimInstance errors are non-terminating by default; the query must turn
+        them into a non-zero exit so query_process_records returns None, not []."""
+        self.assertIn("$ErrorActionPreference = 'Stop'", rr.QUERY_PROCESSES_PS)
+        self.assertIn("Get-CimInstance Win32_Process -ErrorAction Stop", rr.QUERY_PROCESSES_PS)
+
+    def test_terminate_reverifies_identity_before_kill(self):
+        """PID reuse between classification and Terminate must not kill a stranger."""
+        rec = _app(10, "Mozaik.exe", STAGE_A + r"\App\Mozaik.exe")
+        with mock.patch.object(rr, "_powershell") as ps:
+            rr.terminate_process_records([rec])
+        script = ps.call_args.args[0]
+        self.assertIn('-Filter "ProcessId=10"', script)
+        self.assertIn("$p.Name -eq 'Mozaik.exe'", script)
+        self.assertIn("$p.ExecutablePath -eq 'D:\\repo\\work\\run\\stage-A\\App\\Mozaik.exe'", script)
+        bare = _shell(30, "powershell.exe", None)
+        bare["ExecutablePath"] = None
+        with mock.patch.object(rr, "_powershell") as ps:
+            rr.terminate_process_records([bare])
+        self.assertNotIn("ExecutablePath -eq", ps.call_args.args[0])
 
     def test_inspect_owned_processes_handles_records_and_query_failure(self):
         records = [
@@ -363,7 +429,7 @@ class ProcessOwnershipTests(unittest.TestCase):
 
         out = io.StringIO()
         with mock.patch.object(rr, "inspect_owned_processes", side_effect=[with_owned, only_unrelated]), \
-             mock.patch.object(rr, "kill_stray_apps") as kill, \
+             mock.patch.object(rr, "kill_stray_apps", return_value=True) as kill, \
              contextlib.redirect_stdout(out):
             err = rr.check_stray_after_test("e2e_catalog", [STAGE_A], [STAGE_A, WORK_DIR], cleanup=True)
         self.assertIsNone(err)

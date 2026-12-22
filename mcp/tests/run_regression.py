@@ -59,8 +59,9 @@ LAUNCHER_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 QUERY_PROCESSES_PS = r"""
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$procs = @(Get-CimInstance Win32_Process -Filter "Name='Mozaik.exe' OR Name='Optimize.exe' OR Name='powershell.exe' OR Name='pwsh.exe'" |
+$procs = @(Get-CimInstance Win32_Process -ErrorAction Stop -Filter "Name='Mozaik.exe' OR Name='Optimize.exe' OR Name='powershell.exe' OR Name='pwsh.exe'" |
     Select-Object ProcessId, Name, ExecutablePath, CommandLine)
 ConvertTo-Json -InputObject $procs -Compress -Depth 3
 """
@@ -136,19 +137,36 @@ def stage_dirs_for(selected: set[str]) -> list[str]:
 
 def owned_app_roots_for(work_dir: Path, selected: set[str],
                         gcode_app_dir: Path | None) -> list[Path]:
-    """App roots whose Mozaik.exe/Optimize.exe processes belong to this run."""
+    """App roots whose Mozaik.exe/Optimize.exe processes belong to this run.
+
+    Every root is an ownership boundary for process termination, so a root that
+    is a drive root or an ancestor of the work_dir would claim unrelated
+    processes; such a gcode_app_dir is rejected with ValueError.
+    """
     roots = [Path(work_dir) / name for name in stage_dirs_for(selected)]
     if "e2e_gcode" in selected and gcode_app_dir is not None:
-        roots.append(Path(gcode_app_dir))
+        fixture = Path(gcode_app_dir).resolve()
+        wd = Path(work_dir).resolve()
+        if fixture.parent == fixture:
+            raise ValueError(f"--gcode-app-dir must not be a drive root: {gcode_app_dir}")
+        if fixture == wd or fixture in wd.parents:
+            raise ValueError(f"--gcode-app-dir must not contain the work dir: {gcode_app_dir}")
+        roots.append(fixture)
     return roots
 
 
 def launcher_roots_for(work_dir: Path, log_dir: Path, app_roots: list[Path]) -> list[Path]:
-    """Paths that tie a Start-Mozaik-Unlocked.ps1 launcher command line to this run."""
+    """Paths that tie a Start-Mozaik-Unlocked.ps1 launcher command line to this run.
+
+    The worker always launches `-File <stage>\\Start-Mozaik-Unlocked.ps1 -AppDir <app>
+    -RuntimeRoot <stage>\\Runtime`, so the stage/gcode app roots already identify
+    it. The work_dir itself is deliberately NOT a root: a user's unrelated launcher
+    only needs one argument mentioning it (or an 8.3 short name under it) to be
+    misclassified as owned and terminated.
+    """
     roots = list(app_roots)
-    for extra in (Path(work_dir), Path(log_dir)):
-        if extra not in roots:
-            roots.append(extra)
+    if Path(log_dir) not in roots:
+        roots.append(Path(log_dir))
     return roots
 
 
@@ -287,17 +305,30 @@ def _pid(record: object) -> int | None:
 
 
 def terminate_process_records(records: list[dict]) -> None:
-    pids = [pid for pid in (_pid(r) for r in records) if pid is not None]
-    if not pids:
+    """Terminate exactly the classified processes, re-verifying identity first.
+
+    Between classification and Terminate another PowerShell process is spawned,
+    so a PID may have exited and been reused. The re-query therefore matches
+    ProcessId AND Name, and, when the record carried an ExecutablePath, that
+    path as well, before Terminate is issued.
+    """
+    targets: list[tuple[int, str, str]] = []
+    for r in records:
+        pid = _pid(r)
+        if pid is None:
+            continue
+        name = _as_text(_record_field(r, "Name")).strip().replace("'", "''")
+        exe = _as_text(_record_field(r, "ExecutablePath")).strip().replace("'", "''")
+        targets.append((pid, name, exe))
+    if not targets:
         return
-    pid_list = ",".join(str(pid) for pid in pids)
-    script = (
-        "$ErrorActionPreference='SilentlyContinue';"
-        f"foreach ($procId in @({pid_list})) {{"
-        ' Get-CimInstance Win32_Process -Filter "ProcessId=$procId" |'
-        " Invoke-CimMethod -MethodName Terminate | Out-Null }"
+    checks = ";".join(
+        "$p = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue -Filter \"ProcessId={pid}\";"
+        "if ($p -and $p.Name -eq '{name}'{exe_check}) {{ Invoke-CimMethod -InputObject $p -MethodName Terminate -ErrorAction SilentlyContinue | Out-Null }}".format(
+            pid=pid, name=name, exe_check=(" -and $p.ExecutablePath -eq '%s'" % exe) if exe else "")
+        for pid, name, exe in targets
     )
-    _powershell(script)
+    _powershell("$ErrorActionPreference='SilentlyContinue';" + checks)
 
 
 def validate_work_dir(work_dir: Path, protected_root: Path = ROOT) -> str | None:
@@ -329,32 +360,36 @@ def kill_stray_apps(owned_app_roots: list[Path], launcher_roots: list[Path],
     Owned apps are terminated first so owned launchers can finish restoring
     License/credentials on their own; owned launchers still alive after the
     wait are terminated next. Unrelated user processes are never touched.
+
+    Returns False when the process query could not be completed, so callers
+    must not treat an unverified cleanup as success.
     """
     snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
     if snapshot is None:
-        return
+        return False
     if snapshot["ownedApps"]:
         terminate_process_records(snapshot["ownedApps"])
         time.sleep(wait_sec)
         snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
         if snapshot is None:
-            return
+            return False
     if snapshot["ownedLaunchers"]:
         terminate_process_records(snapshot["ownedLaunchers"])
         time.sleep(wait_sec)
+    return True
 
 
 def check_stray_after_test(test: str, owned_app_roots: list[Path], launcher_roots: list[Path],
                            cleanup: bool) -> str | None:
     """Report and optionally clean runner-owned strays after one test.
 
-    Returns an error message when owned strays remain; unrelated user
-    Mozaik/Optimize processes are only reported as skipped.
+    Returns an error message when owned strays remain or when the process
+    query could not be completed (an unverifiable check is not a pass);
+    unrelated user Mozaik/Optimize processes are only reported as skipped.
     """
     snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
     if snapshot is None:
-        print(f"[{test}] warning: could not query running Mozaik/Optimize processes")
-        return None
+        return f"could not query running Mozaik/Optimize processes after {test}; stray check unverified"
     skipped = skipped_unrelated_count(snapshot)
     if skipped:
         print(f"[{test}] skipped {skipped} unrelated Mozaik/Optimize/launcher process(es) not owned by this run")
@@ -363,11 +398,11 @@ def check_stray_after_test(test: str, owned_app_roots: list[Path], launcher_root
         return None
     print(f"[{test}] stray test processes owned by this run: {stray}")
     if cleanup:
-        kill_stray_apps(owned_app_roots, launcher_roots)
+        if not kill_stray_apps(owned_app_roots, launcher_roots):
+            return f"could not query running processes after cleanup of {test}; stray check unverified"
         snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
         if snapshot is None:
-            print(f"[{test}] warning: could not query running processes after cleanup")
-            return None
+            return f"could not re-query running processes after cleanup of {test}; stray check unverified"
         stray = owned_stray_count(snapshot)
     if stray:
         error = f"stray Mozaik/Optimize processes after {test}: {stray}"
@@ -596,30 +631,39 @@ def main(argv: list[str] | None = None) -> int:
         print(work_error)
         return 2
     log_dir = TEST_DIR / "logs" / f"regression-{stamp}"
-    owned_app_roots = owned_app_roots_for(work_dir, selected_set, gcode_app_dir)
+    try:
+        owned_app_roots = owned_app_roots_for(work_dir, selected_set, gcode_app_dir)
+    except ValueError as ex:
+        print(ex)
+        return 2
     launcher_roots = launcher_roots_for(work_dir, log_dir, owned_app_roots)
 
     snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
     if snapshot is None:
-        print("warning: could not query running Mozaik/Optimize processes")
-    else:
-        skipped = skipped_unrelated_count(snapshot)
-        if skipped:
-            print(f"skipped {skipped} unrelated Mozaik/Optimize/launcher process(es) not owned by this run")
-        stray = owned_stray_count(snapshot)
-        if stray:
-            if args.cleanup_stray:
-                print(f"stray test processes owned by this run: {stray}; cleaning up")
-                kill_stray_apps(owned_app_roots, launcher_roots)
-                snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
-                if snapshot is None:
-                    print("warning: could not query running Mozaik/Optimize processes after cleanup")
-                elif owned_stray_count(snapshot):
-                    print(f"stray test processes remain after cleanup: {owned_stray_count(snapshot)}")
-                    return 2
-            else:
-                print(f"stray test processes owned by this run: {stray}; close them or pass --cleanup-stray")
+        # "No residual processes" is an acceptance condition (code-standards 1.3);
+        # a stray check that cannot run must not be reported as a pass.
+        print("could not query running Mozaik/Optimize processes (WMI/CIM unavailable); aborting before any test")
+        return 2
+    skipped = skipped_unrelated_count(snapshot)
+    if skipped:
+        print(f"skipped {skipped} unrelated Mozaik/Optimize/launcher process(es) not owned by this run")
+    stray = owned_stray_count(snapshot)
+    if stray:
+        if args.cleanup_stray:
+            print(f"stray test processes owned by this run: {stray}; cleaning up")
+            if not kill_stray_apps(owned_app_roots, launcher_roots):
+                print("could not query running processes after cleanup; aborting")
                 return 2
+            snapshot = inspect_owned_processes(owned_app_roots, launcher_roots)
+            if snapshot is None:
+                print("could not query running Mozaik/Optimize processes after cleanup; aborting")
+                return 2
+            if owned_stray_count(snapshot):
+                print(f"stray test processes remain after cleanup: {owned_stray_count(snapshot)}")
+                return 2
+        else:
+            print(f"stray test processes owned by this run: {stray}; close them or pass --cleanup-stray")
+            return 2
 
     log_dir.mkdir(parents=True, exist_ok=True)
 
