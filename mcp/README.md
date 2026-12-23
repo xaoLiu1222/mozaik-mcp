@@ -38,7 +38,7 @@
 | `tests/e2e_clear_room.py` | Room Clear 对话框清除 moldings、备份、保存与 counts 核对 |
 | `tests/e2e_visible_exports.py` | visible-only 导出/编辑器/账户/更新工具在隐藏会话返回 requires_visible_session；install_update 返回 external_boundary |
 | `tests/e2e_visible_settings.py` | visible-only `set_units` / `admin_center` 在隐藏会话返回 requires_visible_session |
-| `tests/test_runner_contract.py` | runner 纯单元测试：选择边缘、stage 命名、只读清理、work-dir 安全、预热计数、summary 形状、stray 进程归属（stage/gcode 路径与 launcher 命令行匹配、work-dir 非归属根、查询失败即报错、Terminate 身份复核）（不启动应用） |
+| `tests/test_runner_contract.py` | runner 纯单元测试：选择边缘、stage 命名、只读清理、work-dir 安全（含已含 stage 的目录拒绝复用）、预热计数、summary 形状、stray 进程归属（stage/gcode 路径与 launcher 命令行匹配、work-dir 非归属根、查询失败即报错、Terminate 身份复核、默认目录名含 PID）（不启动应用） |
 | `tests/e2e_saved_view.py` | Save Current View 新建视图、查重、备份与 SavedViews.xml 核对 |
 | `tests/e2e_render_guard.py` | `render_start` 离线会话返回 requires_online_session |
 | `tests/test_safety_contract.py` | 静态安全契约 + 提示/对话框行为纯测试：禁止前台激活/注入 API、禁止休眠的 activate/switch RPC、Warning 不自动确认、ui_menu 走 visible 守卫、Admin Center 无单 CheckBox 回退、Units/Admin Center 只自动处理信息框、空标题窗口按控件 ID 发现、ToggleState 全部经 `_toggle_is_on` 解析（禁止 `bool(toggle_state)`）；纯测试覆盖空标题候选、无消息文本提示连续处理、Warning 不自动关闭、ToggleState 三态与 Indeterminate 复选框仍触发 toggle |
@@ -119,7 +119,7 @@ python .\mcp\tests\run_regression.py --tests e2e_gcode --gcode-app-dir Mozaik-co
 python .\mcp\tests\run_regression.py --exe D:\build\mozaik-mcp.exe --groups A,B
 ```
 
-runner 会把每项测试日志与 `summary.json` 写入 `mcp\tests\logs\regression-<stamp>\`；成功时删除临时 stage，失败时保留。stray 统计与 `--cleanup-stray` 仅针对本次 run 拥有的进程：`ExecutablePath` 位于本次 stage（或 `gcode_app_dir`）下的 `Mozaik.exe`/`Optimize.exe`，以及命令行含本次 stage/gcode 夹具或测试日志目录并运行 `Start-Mozaik-Unlocked.ps1` 的 `powershell.exe`/`pwsh.exe`；work-dir 本身不是归属根。用户/系统里无关的 Mozaik/Optimize 进程只打印跳过说明，不计为 stray、不会被终止；`Terminate` 前会按 ProcessId+Name(+ExecutablePath) 复核身份。进程查询失败时 runner 直接报错退出，不会把"查不到"当成"无残留"。
+runner 会把每项测试日志与 `summary.json` 写入 `mcp\tests\logs\regression-<时间>-<PID>\`；成功时删除临时 stage，失败时保留。每次 run 的 work-dir/log-dir 必须唯一：默认目录名带 PID；`--work-dir` 指向已含 `stage-*` 的目录会被拒绝（可能是并发 run 或失败保留的 stage）。stray 统计与 `--cleanup-stray` 仅针对本次 run 拥有的进程：`ExecutablePath` 位于本次 stage（或 `gcode_app_dir`）下的 `Mozaik.exe`/`Optimize.exe`，以及命令行含本次 stage/gcode 夹具或测试日志目录并运行 `Start-Mozaik-Unlocked.ps1` 的 `powershell.exe`/`pwsh.exe`；work-dir 本身不是归属根。用户/系统里无关的 Mozaik/Optimize 进程只打印跳过说明，不计为 stray、不会被终止；`Terminate` 前会按 ProcessId+Name(+ExecutablePath) 复核身份。进程查询失败时 runner 直接报错退出，不会把"查不到"当成"无残留"。
 
 ## 已知技术边界
 
