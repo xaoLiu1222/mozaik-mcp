@@ -107,7 +107,13 @@ class WorkDirValidationTests(unittest.TestCase):
             self.assertIsNone(rr.validate_work_dir(candidate, protected_root=repo))
             candidate.mkdir(parents=True)
             (candidate / "stage-A").mkdir()
-            self.assertIsNone(rr.validate_work_dir(candidate, protected_root=repo))
+            # A work dir that already holds a stage is a concurrent run or a kept
+            # failed stage; reusing it would remove_tree a possibly-running exe
+            # and let the two runs terminate each other's processes.
+            err = rr.validate_work_dir(candidate, protected_root=repo)
+            self.assertIsNotNone(err)
+            self.assertIn("already contains runner stage directories", err)
+            self.assertIn("stage-A", err)
 
             (candidate / "userfile.txt").write_text("keep", encoding="utf-8")
             self.assertIsNotNone(rr.validate_work_dir(candidate, protected_root=repo))
@@ -116,6 +122,11 @@ class WorkDirValidationTests(unittest.TestCase):
             existing_file.write_text("x", encoding="utf-8")
             self.assertIsNotNone(rr.validate_work_dir(existing_file, protected_root=repo))
             self.assertIsNotNone(rr.validate_work_dir(Path(Path.cwd().anchor), protected_root=repo))
+
+    def test_default_stamp_includes_pid_so_concurrent_runs_do_not_collide(self):
+        """Two runs started in the same second must not share work_dir/log_dir."""
+        text = (rr.TEST_DIR / "run_regression.py").read_text(encoding="utf-8")
+        self.assertRegex(text, r'stamp = dt\.datetime\.now\(\)\.strftime\("%Y%m%d-%H%M%S"\) \+ f"-\{os\.getpid\(\)\}"')
 
 
 class PrewarmTests(unittest.TestCase):

@@ -346,6 +346,15 @@ def validate_work_dir(work_dir: Path, protected_root: Path = ROOT) -> str | None
         if unexpected:
             shown = ", ".join(unexpected[:5])
             return f"--work-dir contains entries not owned by the runner ({shown}): {work_dir}"
+        # A directory that already holds stage-* is either a live concurrent run
+        # or a kept stage from a failed one. Reusing it would make extract_package
+        # remove_tree a stage whose exe may still be running, and would make the
+        # two runs classify and terminate each other's processes.
+        existing_stages = sorted(p.name for p in wd.iterdir() if p.name in STAGE_DIR_NAMES)
+        if existing_stages:
+            shown = ", ".join(existing_stages)
+            return (f"--work-dir already contains runner stage directories ({shown}); "
+                    f"it may belong to another run or a kept failed stage - pass a fresh --work-dir: {work_dir}")
     return None
 
 
@@ -624,7 +633,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"e2e_gcode: missing post fixture under {fixture}; cannot run")
             return 2
 
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    # Second-resolution stamps collide when two runs start in the same second and
+    # would then share work_dir/log_dir and kill each other's processes; the PID
+    # makes the default directories unique per run.
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
     work_dir = (args.work_dir or (ROOT / "work" / f"regression-{stamp}")).resolve()
     work_error = validate_work_dir(work_dir)
     if work_error:
