@@ -172,6 +172,22 @@ def behavior_failures() -> list[str]:
     finally:
         actions._require_main = orig_require_main
         actions.menu_command = orig_menu_command
+
+    # The permanent-delete confirmation is matched exactly on the message so an
+    # unrelated Warning/Notice is never answered on an irreversible delete.
+    if not hasattr(actions, "_is_expected_confirmation"):
+        failures.append("actions.py: _is_expected_confirmation is missing; permanent delete would answer any Warning")
+    else:
+        # Observed dialog text on 15.0.7.0 (regression-20261224-104502 action_required payload).
+        expected = "Permanently delete selected jobs?"
+        if getattr(actions, "_PERMANENT_DELETE_CONFIRM", None) != expected:
+            failures.append("actions.py: _PERMANENT_DELETE_CONFIRM must be the observed 'Permanently delete selected jobs?'")
+        for msg, want in ((expected, True), ("  Permanently   delete selected jobs?  ", True),
+                          ("Permanently delete MCP Trash Test?", False), (None, False), ("", False),
+                          ("Warning: could not permanently delete selected jobs?", False)):
+            got = actions._is_expected_confirmation(msg, expected)
+            if got is not want:
+                failures.append(f"actions.py: _is_expected_confirmation({msg!r}) returned {got}, expected {want}")
     return failures
 
 
@@ -217,9 +233,30 @@ def main() -> int:
         failures.append("actions.py: _radio_selected must treat only UIA ToggleState 1 as selected")
     if not toggle or "value == 1" not in toggle.group(0) or "return None" not in toggle.group(0):
         failures.append("actions.py: _toggle_is_on must map ToggleState 1->True, 0->False, other->None")
-    for m in re.finditer(r"bool\((?:st|state)\.get\([\"']toggle_state[\"']\)\)", actions):
+    for m in re.finditer(r"bool\(\s*\w+(?:\[[\"']toggle_state[\"']\]|\.get\([\"']toggle_state[\"']\))", actions):
         line = actions.count("\n", 0, m.start()) + 1
         failures.append(f"actions.py:{line}: bool(toggle_state) treats Indeterminate(2) as checked; use _toggle_is_on")
+    # Class-level rule: every visible-only tool (one that calls require_visible_for_menu)
+    # must not auto-answer Save/Warning prompts. The rule used to be asserted per tool and
+    # siblings drifted; this walks the whole file instead of naming functions.
+    for m in re.finditer(r"^def (\w+)\(.*?(?=^def |\Z)", actions, re.M | re.S):
+        body = m.group(0)
+        if "require_visible_for_menu(" not in body or m.group(1) in ("menu_command",):
+            continue
+        for banned, label in (("handle_auto_prompts(", "handle_auto_prompts"),
+                              ("_drain_prompts(session)", "_drain_prompts(info_only=False)")):
+            if banned in body:
+                line = actions.count("\n", 0, m.start() + body.index(banned)) + 1
+                failures.append(f"actions.py:{line}: visible-only {m.group(1)} must not call {label} (auto-answers Save/Warning)")
+    # "Warning" must only ever be answered by code that reads the message first
+    # (either verifies it, or records it as part of a modelled flow the caller opted into).
+    for m in re.finditer(r"==\s*[\"']Warning[\"']", actions):
+        line = actions.count("\n", 0, m.start()) + 1
+        window = actions[max(0, m.start() - 120):m.start() + 700]
+        reads_message = ("MessageTextBox" in window or "_capture_gcode_dialog_message(" in window
+                         or "_is_expected_confirmation(" in window)
+        if not reads_message:
+            failures.append(f"actions.py:{line}: a Warning title is answered without reading its message")
     failures.extend(behavior_failures())
     if failures:
         for f in failures:

@@ -26,7 +26,7 @@ def main() -> int:
     ok = False
     try:
         tools = [t["name"] for t in client._request("tools/list", {}, timeout=30)["result"]["tools"]]
-        print("TOOLS", len(tools), [n for n in ("export_cutlist", "export_html_report", "export_dxf_sheets", "manage_licenses", "paperless_configure", "paperless_export", "open_library_editor", "account_session", "check_for_updates", "install_update", "ui_menu") if n in tools])
+        print("TOOLS", len(tools), [n for n in ("export_cutlist", "export_html_report", "export_dxf_sheets", "manage_licenses", "paperless_configure", "paperless_export", "open_library_editor", "account_session", "check_for_updates", "cnc_request_post", "install_update", "ui_menu") if n in tools])
         err, data, text = tool_result(client.tool("start_session", {"mode": "hidden", "online": False, "startup_timeout_sec": 240}, timeout=300))
         print("START", err, data.get("sessionId") if isinstance(data, dict) else text[:300])
         if err:
@@ -77,6 +77,11 @@ def main() -> int:
         print("UI_MENU_GUARD", err, (data.get("error") or {}).get("code") if isinstance(data, dict) else text[:300])
         if not err or (data.get("error") or {}).get("code") != "requires_visible_session":
             raise RuntimeError(f"ui_menu did not require visible: {text[:800]}")
+        # cnc_request_post is visible-only via actions.menu_command; it had no hidden guard test.
+        err, data, text = tool_result(client.tool("cnc_request_post", {"session_id": session_id}, timeout=60))
+        print("CNC_REQUEST_POST_GUARD", err, (data.get("error") or {}).get("code") if isinstance(data, dict) else text[:300])
+        if not err or (data.get("error") or {}).get("code") != "requires_visible_session":
+            raise RuntimeError(f"cnc_request_post did not require visible: {text[:800]}")
         err, data, text = tool_result(client.tool("close_session", {"session_id": session_id}, timeout=120))
         print("CLOSE", err, data.get("closed") if isinstance(data, dict) else text[:300])
         if err:

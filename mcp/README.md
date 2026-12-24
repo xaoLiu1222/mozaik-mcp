@@ -77,7 +77,7 @@
 
 首次启动恢复：当前分发包已预置干净的 `App\State.dat`（固定过去日期码），全新解压后首次启动不再出现 `Invalid Date Codes` Notice。`start_session` 仍保留兼容恢复逻辑：旧包或 `State.dat` 缺失/无效时，MCP 会消费 `Invalid Date Codes` Notice，在应用自行退出后受控重启自有实例一次，并在结果中返回 `startupRecovery`。相关实现：`actions.ensure_stable_startup`、`_drain_prompts`。
 
-当前边界与后续：visible-only 语义（Cutlist/HTML/DXF/Paperless/Manage Licenses/Library 编辑器/Account/Updates/Units/Admin Center）、online 渲染/登录/更新安装仍未在交互式/在线环境实机验收；`render_start` 离线返回 `requires_online_session`，`install_update` 始终 `external_boundary`。Libraries CRUD、Preferences、画布/产品编辑、undo/redo 未专用化为语义工具，当前通过编辑器入口 + `ui_*` 操作；在没有 visible 验收前不加入未经验证的语义写入。
+当前边界与后续：visible-only 语义（Cutlist/HTML/DXF/Paperless/Manage Licenses/Library 编辑器/Units/Admin Center/Request CNC Post、`account_session` 的 logout 分支）、online 渲染/登录/更新安装仍未在交互式/在线环境实机验收（目前只有 `attach_session`+`list_jobs` 与 `account_session(action="login")` 在最终包可见会话实测通过）；`render_start` 离线返回 `requires_online_session`，`install_update` 始终 `external_boundary`。Libraries CRUD、Preferences、画布/产品编辑、undo/redo 未专用化为语义工具，当前通过编辑器入口 + `ui_*` 操作；在没有 visible 验收前不加入未经验证的语义写入。
 
 安全与稳定性契约（评审收口）：`ui_menu` 与语义菜单共用 `actions.menu_command`，隐藏会话统一返回 `requires_visible_session`；worker 已移除 `activate_window`/`switch_window` RPC 及 `SetForegroundWindow`/`SwitchToThisWindow` 调用；`close_app` 不再自动确认 `Warning`（`Notice`/`Done.`/`Success`/`Finished` 仍自动确认）；`restart_owned_app` 在 `wait_for_main` 出现 `startup_timeout` 且存在 Mozaik 窗口时关闭并重试一次，`startup_timeout` 详情包含 launcher 状态用于诊断。
 

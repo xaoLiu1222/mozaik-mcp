@@ -295,22 +295,35 @@ def handle_auto_prompts(session: Session, max_rounds: int = 12) -> list[str]:
     return messages
 
 
-def _drain_prompts(session: Session, quiet: float = 0.35, timeout: float = 4.0) -> list[str]:
+def _drain_prompts(session: Session, quiet: float = 0.35, timeout: float = 4.0,
+                   info_only: bool = False) -> list[str]:
     """Wait for the UI to settle with no newly appearing Notice/Done prompts.
 
     Mozaik may show 'Invalid Date Codes' asynchronously after Home loads. Clicking an
     action button while that modal is still open can leave the app with no visible
     window, so drain prompts immediately before invoking Home controls.
+
+    info_only=True keeps the settle behaviour but never answers Save/Warning prompts;
+    visible-only tools must use this so a leftover edit is not silently saved.
     """
     messages: list[str] = []
     started = time.time()
     quiet_since = time.time()
     while time.time() - started < timeout:
-        got = handle_auto_prompts(session)
-        if got:
-            messages.extend(got)
-            quiet_since = time.time()
-            continue
+        if info_only:
+            # Progress is tracked by the handled flag, not the message list: a
+            # message-less Done./Success box is still a handled prompt.
+            batch, handled = _handle_info_prompts_once(session)
+            messages.extend(batch)
+            if handled:
+                quiet_since = time.time()
+                continue
+        else:
+            got = handle_auto_prompts(session)
+            if got:
+                messages.extend(got)
+                quiet_since = time.time()
+                continue
         if time.time() - quiet_since >= quiet:
             break
         time.sleep(0.1)
@@ -876,6 +889,26 @@ def _move_job_category(session: Session, job_id: str, target: str) -> dict:
                    {"currentCategory": _job_category(job_id), "windows": windows(session)})
 
 
+# Observed confirmation for Trash > Delete on 15.0.7.0: a "Notice" dialog whose
+# message is MozaikData.MessageBoxText.resx PermanentlyDeleteSelectedJobs (the
+# row-select form; the single-job "PermanentlyDelete0" text is not what this path
+# shows). Captured by the action_required payload in regression-20261224-104502.
+_PERMANENT_DELETE_CONFIRM = "Permanently delete selected jobs?"
+
+
+def _is_expected_confirmation(message: object, expected: str) -> bool:
+    """True when a dialog message is exactly the modelled confirmation text.
+
+    The comparison is whitespace-insensitive so a wrapped MessageTextBox still
+    matches, but it is otherwise exact: a Warning is never confirmed because it
+    merely *mentions* the expected words.
+    """
+    def norm(value: object) -> str:
+        return " ".join(str(value or "").split()).casefold()
+
+    return norm(message) == norm(expected)
+
+
 def _permanent_delete_from_trash(session: Session, job_id: str) -> dict:
     mw = _ensure_home(session)
     mw = _require_main(session)
@@ -895,7 +928,7 @@ def _permanent_delete_from_trash(session: Session, job_id: str) -> dict:
             title = (w.get("title") or "").strip()
             if title.startswith("Mozaik Enterprise") or title.startswith("Optimize!"):
                 continue
-            if title in ("Notice", "Warning"):
+            if title in ("Notice", "Warning", "Confirm"):
                 tree = get_tree(session, window_hwnd=str(w["hwnd"]), max_depth=6, max_nodes=100).get("nodes", [])
                 msg_edit = next((n for n in tree if n.get("automation_id") in ("MessageTextBox", "Message_TextBox")), None)
                 msg = None
@@ -905,10 +938,14 @@ def _permanent_delete_from_trash(session: Session, job_id: str) -> dict:
                     except Exception:
                         pass
                 yes = next((n for n in tree if n.get("automation_id") in ("Yes_Button", "OK_Button")), None)
-                if yes:
+                # This is an irreversible delete: a prompt is answered only when its
+                # message is exactly this tool's own confirmation (observed text; see
+                # _PERMANENT_DELETE_CONFIRM). The match is on the message, not the title.
+                if yes and _is_expected_confirmation(msg, _PERMANENT_DELETE_CONFIRM):
                     invoke(session, yes["id"])
                     time.sleep(0.6)
                     break
+                raise action_required(session, w, msg)
             elif title == "Done.":
                 handle_auto_prompts(session)
                 break
@@ -2764,7 +2801,7 @@ def _paperless_configure_in_dialog(session: Session, dlg: dict, dest: Path) -> N
     invoke(session, ok[0]["id"])
     deadline = time.time() + 15
     while time.time() < deadline and any((w.get("hwnd") == cfg["hwnd"]) for w in windows(session)):
-        handle_auto_prompts(session); time.sleep(0.35)
+        handle_info_prompts(session); time.sleep(0.35)
     if any((w.get("hwnd") == cfg["hwnd"]) for w in windows(session)):
         raise AppError("paperless_config_stuck", "Device Configuration dialog did not close after OK", {"windows": windows(session)})
 
@@ -2781,7 +2818,7 @@ def paperless_configure(session: Session, dest_dir: str) -> dict:
     dlg = _paperless_open_dialog(session)
     try:
         _paperless_configure_in_dialog(session, dlg, dest)
-        messages = handle_auto_prompts(session)
+        messages = handle_info_prompts(session)
         location = _paperless_location()
         return {"destDir": str(dest), "fileLocation": location, "backup": backup, "messages": messages}
     finally:
@@ -2828,7 +2865,7 @@ def paperless_export(session: Session, dest_dir: str | None = None, run_name: st
                         before[str(p)] = p.stat().st_mtime_ns
                     except Exception:
                         pass
-        _drain_prompts(session)
+        _drain_prompts(session, info_only=True)
         export_btn = find_elements(session, window_hwnd=hwnd, automation_id="ExportAll_Button", max_results=2)
         if not export_btn or not export_btn[0].get("enabled"):
             raise AppError("ui_unavailable", "ExportAll button is not available")
@@ -2842,7 +2879,7 @@ def paperless_export(session: Session, dest_dir: str | None = None, run_name: st
                     break
             if tpl:
                 break
-            handle_auto_prompts(session)
+            handle_info_prompts(session)
             time.sleep(0.4)
         messages = []
         if tpl:
@@ -2859,7 +2896,7 @@ def paperless_export(session: Session, dest_dir: str | None = None, run_name: st
         deadline = time.time() + max(15.0, timeout)
         new_files = []
         while time.time() < deadline:
-            messages.extend(handle_auto_prompts(session))
+            messages.extend(handle_info_prompts(session))
             new_files = []
             if export_dir.exists():
                 for p in export_dir.rglob("*"):
@@ -2984,7 +3021,7 @@ def check_for_updates(session: Session) -> dict:
     deadline = time.time() + 15
     messages = []
     while time.time() < deadline:
-        messages.extend(handle_auto_prompts(session))
+        messages.extend(handle_info_prompts(session))
         if messages:
             break
         time.sleep(0.5)
@@ -3020,7 +3057,7 @@ def export_dxf_sheets(session: Session, timeout: float = 120.0) -> dict:
     messages = []
     new_files = []
     while time.time() < deadline:
-        messages.extend(handle_auto_prompts(session))
+        messages.extend(handle_info_prompts(session))
         new_files = []
         if dxf_dir.exists():
             for p in dxf_dir.rglob("*.dxf"):
@@ -3509,7 +3546,7 @@ def export_cutlist(session: Session, format: str = "csv", dest_dir: str = "") ->
         deadline = time.time() + 60
         messages = []
         while time.time() < deadline:
-            messages.extend(handle_auto_prompts(session))
+            messages.extend(handle_info_prompts(session))
             cur = windows(session)
             if not any((w.get("hwnd") == dlg["hwnd"]) for w in cur):
                 break
@@ -3584,7 +3621,7 @@ def export_html_report(session: Session, tab: str = "cutlist", timeout: float = 
     deadline = time.time() + max(10.0, timeout)
     new_files = []
     while time.time() < deadline:
-        messages.extend(handle_auto_prompts(session))
+        messages.extend(handle_info_prompts(session))
         new_files = []
         if reports.exists():
             for p in reports.rglob("*"):
@@ -4313,15 +4350,9 @@ def clear_room(session: Session, room: str | None = None, clear: list[str] | Non
         if not any((w.get("title") or "") == "Room Clear" for w in cur):
             remaining = other_windows(session)
             if remaining:
-                # Handle a possible explicit confirmation dialog; otherwise require action.
-                warn = next((w for w in remaining if (w.get("title") or "") in ("Warning", "Confirm")), None)
-                if warn:
-                    yes = _first_button(session, str(warn["hwnd"]), ("Yes_Button", "OK_Button"), ("Yes", "OK"))
-                    if yes:
-                        messages.append(f"confirmed: {warn.get('title')}")
-                        invoke(session, yes)
-                        time.sleep(0.5)
-                        continue
+                # Room Clear has no modelled confirmation dialog (its own dialog is closed by
+                # OK_Button above), so any Warning/Confirm here is unexpected: surface it
+                # instead of answering Yes to an unknown prompt on a destructive operation.
                 raise action_required(session, remaining[0])
             break
         time.sleep(0.4)
