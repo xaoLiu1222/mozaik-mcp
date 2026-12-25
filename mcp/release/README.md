@@ -144,7 +144,7 @@ DSH 修改后需要重载 DSH 或新开会话。`mcp-config.json` 是通用 `mcp
 
 `list_libraries`、`get_library_item`、`open_library_editor`
 
-- `open_library_editor(kind, close=True)`：**visible session only**。Libraries 菜单（Products/Materials/Material Templates/Texture Groups/Parts/Doors/Drawer Boxes/Hardware/Part Templates/Inserts/Shapes/Notes/Replacement Rules/Door Column Pricing/Edge Assignments）打开编辑器，返回脱敏控件快照（最多 80 项）后默认 Cancel/关闭；隐藏会话 requires_visible_session。实际 CRUD 仍需通过编辑器控件或后续专用工具。
+- `open_library_editor(kind, close=True)`：**visible session only**。Libraries 菜单（Products/Materials/Material Templates/Texture Groups/Parts/Doors/Drawer Boxes/Hardware/Part Templates/Inserts/Shapes/Notes/Replacement Rules/Door Column Pricing/Edge Assignments）打开编辑器，返回脱敏控件快照（最多 80 项）后默认 Cancel/关闭；隐藏会话 requires_visible_session。编辑器窗口按**它暴露的控件**识别（必须含 `Cancel_Button`），不是“第一个有标题的窗口”——叠在上面的 Notice 不会被当成编辑器，也不会被关闭；15s 内没有这样的窗口返回 `library_dialog_missing`（附当时其它窗口标题）。实际 CRUD 仍需通过编辑器控件或后续专用工具。
 
 ### Settings（Job Manager Settings 列可见性 + Units/Admin Center visible-only）
 
