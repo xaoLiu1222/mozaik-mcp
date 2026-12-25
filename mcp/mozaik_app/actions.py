@@ -2950,16 +2950,25 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
         raise AppError("invalid_argument", f"unknown library kind {kind!r}", {"kinds": sorted(_LIBRARY_MENU_ITEMS)})
     menu_command(session, ["Libraries", label])
     dlg = None
+    others: list[dict] = []
     deadline = time.time() + 15
     while time.time() < deadline:
-        cands = other_windows(session)
-        if cands:
-            # Prefer a top-level window that exposes at least one control.
-            dlg = cands[0]
+        # An editor is identified by what it exposes, not by being the first titled
+        # window: every library dialog has OK_Button + Cancel_Button (BAML, e.g.
+        # materialslibrarydialog). A Notice exposes only OK_Button, so it is never
+        # mistaken for the editor and never closed by the `finally` below.
+        others = []
+        for w in other_windows(session):
+            if find_elements(session, window_hwnd=str(w["hwnd"]), automation_id="Cancel_Button", max_results=1):
+                dlg = w
+                break
+            others.append(w)
+        if dlg:
             break
         time.sleep(0.4)
     if not dlg:
-        raise AppError("library_dialog_missing", f"Libraries > {label} did not open a window", {"windows": windows(session)})
+        raise AppError("library_dialog_missing", f"Libraries > {label} did not open an editor window",
+                       {"windows": windows(session), "otherWindows": [w.get("title") for w in others]})
     hwnd = str(dlg["hwnd"])
     controls = []
     try:

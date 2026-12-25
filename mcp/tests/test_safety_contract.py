@@ -188,6 +188,57 @@ def behavior_failures() -> list[str]:
             got = actions._is_expected_confirmation(msg, expected)
             if got is not want:
                 failures.append(f"actions.py: _is_expected_confirmation({msg!r}) returned {got}, expected {want}")
+
+    # open_library_editor must pick the editor by a control it exposes (Cancel_Button),
+    # not the first titled window; a Notice on top must never be adopted (and closed).
+    windows_seen = [
+        {"hwnd": 11, "title": "Notice", "class": "HwndWrapper", "process": "Mozaik.exe"},
+        {"hwnd": 12, "title": "Stock Materials Library", "class": "HwndWrapper", "process": "Mozaik.exe"},
+    ]
+    controls_by_hwnd = {"11": {"OK_Button": "n1"}, "12": {"OK_Button": "n2", "Cancel_Button": "n3"}}
+    closed: list[str] = []
+    orig = {name: getattr(actions, name) for name in
+            ("windows", "other_windows", "find_elements", "menu_command", "_require_main", "get_tree", "invoke", "wreq")}
+    real_time, real_sleep = actions.time.time, actions.time.sleep
+    try:
+        actions.windows = lambda _s: windows_seen
+        actions.other_windows = lambda _s, **kw: windows_seen
+        actions.find_elements = lambda _s, window_hwnd="", automation_id="", max_results=1, **kw: (
+            [{"id": controls_by_hwnd.get(window_hwnd, {}).get(automation_id)}]
+            if automation_id in controls_by_hwnd.get(window_hwnd, {}) else [])
+        actions.menu_command = lambda _s, path, **kw: {"ok": True}
+        actions._require_main = lambda _s: {"hwnd": 1}
+        actions.get_tree = lambda _s, window_hwnd="", **kw: {"nodes": []}
+
+        def fake_wreq(_s, method, timeout=15, **params):
+            if method == "close_window":
+                closed.append(str(params.get("window_hwnd")))
+            return {}
+
+        actions.wreq = fake_wreq
+        actions.invoke = lambda _s, node_id, **kw: None
+        res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "materials", close=True)
+        if res.get("windowTitle") != "Stock Materials Library":
+            failures.append(f"actions.py: open_library_editor adopted {res.get('windowTitle')!r}, expected the editor window")
+        if closed and "11" in closed:
+            failures.append("actions.py: open_library_editor closed a Notice instead of / along with the editor")
+        # With only a Notice present the tool must fail with library_dialog_missing, not adopt it.
+        # Fast-forward the clock so the 15s wait does not run for real.
+        clock = {"t": 1000.0}
+        actions.windows = lambda _s: windows_seen[:1]
+        actions.other_windows = lambda _s, **kw: windows_seen[:1]
+        actions.time.sleep = lambda _s: clock.__setitem__("t", clock["t"] + 1.0)
+        actions.time.time = lambda: clock["t"]
+        try:
+            actions.open_library_editor(types.SimpleNamespace(mode="visible"), "materials", close=True)
+            failures.append("actions.py: open_library_editor adopted a Notice as the editor")
+        except actions.AppError as ex:
+            if ex.code != "library_dialog_missing":
+                failures.append(f"actions.py: open_library_editor notice-only code {ex.code!r}")
+    finally:
+        actions.time.time, actions.time.sleep = real_time, real_sleep
+        for name, value in orig.items():
+            setattr(actions, name, value)
     return failures
 
 
@@ -248,6 +299,12 @@ def main() -> int:
             if banned in body:
                 line = actions.count("\n", 0, m.start() + body.index(banned)) + 1
                 failures.append(f"actions.py:{line}: visible-only {m.group(1)} must not call {label} (auto-answers Save/Warning)")
+    # No tool may adopt a window as a dialog just because other_windows() listed it
+    # first: that is the "only checkbox in the window" heuristic in another shape, and
+    # the tool then acts on (and closes) whatever window happened to be on top.
+    for m in re.finditer(r"=\s*other_windows\([^)\n]*\)\s*\[\s*0\s*\]", actions):
+        line = actions.count("\n", 0, m.start()) + 1
+        failures.append(f"actions.py:{line}: adopting other_windows()[0] as a dialog is positional; confirm the window by a control ID")
     # "Warning" must only ever be answered by code that reads the message first
     # (either verifies it, or records it as part of a modelled flow the caller opted into).
     for m in re.finditer(r"==\s*[\"']Warning[\"']", actions):
