@@ -191,21 +191,24 @@ def behavior_failures() -> list[str]:
 
     # open_library_editor must pick the editor by a control it exposes (Cancel_Button),
     # not the first titled window; a Notice on top must never be adopted (and closed).
-    windows_seen = [
-        {"hwnd": 11, "title": "Notice", "class": "HwndWrapper", "process": "Mozaik.exe"},
-        {"hwnd": 12, "title": "Stock Materials Library", "class": "HwndWrapper", "process": "Mozaik.exe"},
-    ]
-    controls_by_hwnd = {"11": {"OK_Button": "n1"}, "12": {"OK_Button": "n2", "Cancel_Button": "n3"}}
+    # The editor is recognised by NOT being a message box, not by a button: at least
+    # replacementrulesdialog.baml has no Cancel_Button, and most editors' BAML is not
+    # in the tree, so any "has button X" rule would be a guess about 13 of 15 kinds.
+    notice = {"hwnd": 11, "title": "Notice", "class": "HwndWrapper", "process": "Mozaik.exe"}
+    editor = {"hwnd": 12, "title": "Replacement Rules", "class": "HwndWrapper", "process": "Mozaik.exe"}
+    save_prompt = {"hwnd": 13, "title": "Save?", "class": "HwndWrapper", "process": "Mozaik.exe"}
+    state = {"windows": [notice, editor]}
     closed: list[str] = []
+    invoked: list[str] = []
     orig = {name: getattr(actions, name) for name in
             ("windows", "other_windows", "find_elements", "menu_command", "_require_main", "get_tree", "invoke", "wreq")}
     real_time, real_sleep = actions.time.time, actions.time.sleep
     try:
-        actions.windows = lambda _s: windows_seen
-        actions.other_windows = lambda _s, **kw: windows_seen
+        actions.windows = lambda _s: list(state["windows"])
+        actions.other_windows = lambda _s, **kw: list(state["windows"])
+        # This editor exposes no Cancel_Button on purpose.
         actions.find_elements = lambda _s, window_hwnd="", automation_id="", max_results=1, **kw: (
-            [{"id": controls_by_hwnd.get(window_hwnd, {}).get(automation_id)}]
-            if automation_id in controls_by_hwnd.get(window_hwnd, {}) else [])
+            [{"id": "ok"}] if (automation_id == "OK_Button" and window_hwnd == "12") else [])
         actions.menu_command = lambda _s, path, **kw: {"ok": True}
         actions._require_main = lambda _s: {"hwnd": 1}
         actions.get_tree = lambda _s, window_hwnd="", **kw: {"nodes": []}
@@ -213,20 +216,41 @@ def behavior_failures() -> list[str]:
         def fake_wreq(_s, method, timeout=15, **params):
             if method == "close_window":
                 closed.append(str(params.get("window_hwnd")))
+                if str(params.get("window_hwnd")) == "12":
+                    # Closing a dirty editor raises Save? and leaves the editor open.
+                    state["windows"] = [notice, editor, save_prompt]
             return {}
 
         actions.wreq = fake_wreq
-        actions.invoke = lambda _s, node_id, **kw: None
-        res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "materials", close=True)
-        if res.get("windowTitle") != "Stock Materials Library":
+        actions.invoke = lambda _s, node_id, **kw: invoked.append(node_id)
+        try:
+            res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
+        except actions.AppError as ex:
+            # An editor without Cancel_Button must still be found; failing here means the
+            # selection rule guesses about a button most editors' BAML cannot confirm.
+            failures.append(f"actions.py: open_library_editor rejected an editor with no Cancel_Button ({ex.code})")
+            res = {}
+        if res and res.get("windowTitle") != "Replacement Rules":
             failures.append(f"actions.py: open_library_editor adopted {res.get('windowTitle')!r}, expected the editor window")
-        if closed and "11" in closed:
-            failures.append("actions.py: open_library_editor closed a Notice instead of / along with the editor")
+        if "11" in closed or "11" in invoked:
+            failures.append("actions.py: open_library_editor closed/invoked a Notice")
+        if res and (not res.get("savePromptLeft") or res.get("closed") is not False):
+            failures.append(f"actions.py: open_library_editor did not report a leftover Save? prompt: {res}")
+        if invoked and any(n in ("yes", "no") for n in invoked):
+            failures.append("actions.py: open_library_editor answered the Save? prompt")
+        # Clean editor: closes and reports closed=True.
+        state["windows"] = [editor]
+        actions.wreq = lambda _s, method, timeout=15, **params: (closed.append(str(params.get("window_hwnd"))) if method == "close_window" else None) or (state.__setitem__("windows", []) if method == "close_window" else None) or {}
+        try:
+            res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
+            if res.get("closed") is not True or res.get("savePromptLeft"):
+                failures.append(f"actions.py: open_library_editor clean editor result wrong: {res}")
+        except actions.AppError as ex:
+            failures.append(f"actions.py: open_library_editor rejected a clean editor with no Cancel_Button ({ex.code})")
         # With only a Notice present the tool must fail with library_dialog_missing, not adopt it.
         # Fast-forward the clock so the 15s wait does not run for real.
         clock = {"t": 1000.0}
-        actions.windows = lambda _s: windows_seen[:1]
-        actions.other_windows = lambda _s, **kw: windows_seen[:1]
+        state["windows"] = [notice]
         actions.time.sleep = lambda _s: clock.__setitem__("t", clock["t"] + 1.0)
         actions.time.time = lambda: clock["t"]
         try:
@@ -299,6 +323,25 @@ def main() -> int:
             if banned in body:
                 line = actions.count("\n", 0, m.start() + body.index(banned)) + 1
                 failures.append(f"actions.py:{line}: visible-only {m.group(1)} must not call {label} (auto-answers Save/Warning)")
+        # Indirect form: wait_for_window()/_wait_tree_ready() auto-answer prompts by default,
+        # so a visible-only tool may only call them with the auto-answer switched off.
+        for m2 in re.finditer(r"\b(wait_for_window|_wait_tree_ready)\(", body):
+            # Take the call up to the matching close paren so nested parens in a lambda do not cut it short.
+            depth, end = 0, m2.start()
+            for idx in range(m2.end() - 1, len(body)):
+                if body[idx] == "(":
+                    depth += 1
+                elif body[idx] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end = idx
+                        break
+            call = body[m2.start():end + 1]
+            off = ("handle_notices=False" in call) or ("handle_warning=False" in call)
+            default_on = m2.group(1) == "wait_for_window" or "handle_warning=True" in call
+            if default_on and not off:
+                line = actions.count("\n", 0, m.start() + m2.start()) + 1
+                failures.append(f"actions.py:{line}: visible-only {m.group(1)} calls {m2.group(1)} with default prompt handling (auto-answers Save/Warning)")
     # No tool may adopt a window as a dialog just because other_windows() listed it
     # first: that is the "only checkbox in the window" heuristic in another shape, and
     # the tool then acts on (and closes) whatever window happened to be on top.

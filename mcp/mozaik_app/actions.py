@@ -2940,6 +2940,11 @@ _LIBRARY_MENU_ITEMS = {
     "edge_assignments": "Edge Assignments...",
 }
 
+# Captions the application uses for message boxes (MozaikData.MessageBoxText.resx).
+# No library editor is titled with one of these, so they identify a prompt that may
+# be sitting on top of an editor rather than the editor itself.
+_MESSAGE_BOX_TITLES = frozenset({"Notice", "Warning", "Confirm", "Error", "Finished", "Success", "Save?", "Done.", "Complete"})
+
 
 def open_library_editor(session: Session, kind: str, close: bool = True) -> dict:
     """Visible-only: open a Libraries menu editor and return a redacted control snapshot."""
@@ -2953,13 +2958,17 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
     others: list[dict] = []
     deadline = time.time() + 15
     while time.time() < deadline:
-        # An editor is identified by what it exposes, not by being the first titled
-        # window: every library dialog has OK_Button + Cancel_Button (BAML, e.g.
-        # materialslibrarydialog). A Notice exposes only OK_Button, so it is never
-        # mistaken for the editor and never closed by the `finally` below.
+        # An editor is any Mozaik window other than the main one and other than an
+        # information/decision message box. Message-box captions are a small fixed
+        # set of resource strings (MozaikData.MessageBoxText.resx), and no library
+        # editor uses one as its title, so a Notice on top is never adopted (nor
+        # closed by the `finally` below). The check is on the title, which costs no
+        # UIA round-trips; it must NOT be "has Cancel_Button" because at least
+        # replacementrulesdialog.baml has no Cancel button, and most editors' BAML
+        # is not in this tree to check.
         others = []
         for w in other_windows(session):
-            if find_elements(session, window_hwnd=str(w["hwnd"]), automation_id="Cancel_Button", max_results=1):
+            if (w.get("title") or "").strip() not in _MESSAGE_BOX_TITLES:
                 dlg = w
                 break
             others.append(w)
@@ -2971,6 +2980,7 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
                        {"windows": windows(session), "otherWindows": [w.get("title") for w in others]})
     hwnd = str(dlg["hwnd"])
     controls = []
+    result = {"library": kind, "windowTitle": dlg.get("title"), "controls": controls, "closed": False}
     try:
         tree = get_tree(session, window_hwnd=hwnd, max_depth=12, max_nodes=600).get("nodes", [])
         for n in tree:
@@ -2981,9 +2991,13 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
                                  "enabled": n.get("enabled")})
             if len(controls) >= 80:
                 break
-        return {"library": kind, "windowTitle": dlg.get("title"), "controls": controls, "closed": False}
+        return result
     finally:
         if close:
+            # Closing is only allowed to be lossless. If the editor has unsaved
+            # changes, Cancel/close raises a "Save?" prompt; answering it (Yes saves
+            # without the user asking, No discards their edits) is not this tool's
+            # decision to make, so nothing further is clicked and the prompt is reported.
             try:
                 close_btn = find_elements(session, window_hwnd=hwnd, automation_id="Cancel_Button", max_results=2)
                 if close_btn:
@@ -2991,6 +3005,19 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
                 else:
                     wreq(session, "close_window", timeout=15, window_hwnd=hwnd)
                 time.sleep(0.4)
+            except Exception:
+                pass
+            try:
+                now = windows(session)
+                still_open = any(w.get("hwnd") == dlg.get("hwnd") for w in now)
+                save_prompt = next((w for w in now
+                                    if (w.get("title") or "").strip() in ("Save?", "Save Changes?", "Save")), None)
+                result["closed"] = not still_open and save_prompt is None
+                if save_prompt is not None:
+                    # Left for the user: the editor is still open with its Save? prompt.
+                    result["savePromptLeft"] = True
+                    result["note"] = ("the editor has unsaved changes; a Save? prompt was left on screen and nothing "
+                                      "was answered - resolve it in the UI before continuing")
             except Exception:
                 pass
 
@@ -3518,8 +3545,10 @@ def export_cutlist(session: Session, format: str = "csv", dest_dir: str = "") ->
     select(session, min(tabs, key=lambda n: n.get("depth", 999))["id"])
     time.sleep(0.8)
     menu_command(session, ["File", "Export", "Export Cutlist..."])
+    # handle_notices=False: this is a visible-only tool, so a leftover "Save Changes?"
+    # must be surfaced, not answered Yes by wait_for_window's default.
     dlg, _ = wait_for_window(session, lambda w: "cutlist export" in (w.get("title") or "").lower()
-                             or "Cutlist Export" in (w.get("title") or ""), 15)
+                             or "Cutlist Export" in (w.get("title") or ""), 15, handle_notices=False)
     if not dlg:
         # Some locales may localize the title; locate the top-level dialog with Exp_Button.
         deadline = time.time() + 8
