@@ -173,12 +173,38 @@ def behavior_failures() -> list[str]:
         actions._require_main = orig_require_main
         actions.menu_command = orig_menu_command
 
+    # Every caption in _MESSAGE_BOX_TITLES must be a real resource value, so the set
+    # cannot drift from what the application shows. _Error is deliberately absent:
+    # it is a caption the app uses (84 call sites) whose rendered text is not in any
+    # resx in this tree, so it is recorded as a known gap rather than guessed.
+    resx_dir = ROOT / "analysis" / "decompiled" / "MozaikDataFull"
+    values: set[str] = set()
+    for resx_name in ("MozaikData.MessageBoxText.resx", "MozaikData.DialogText.resx"):
+        resx = resx_dir / resx_name
+        if resx.is_file():
+            for m in re.finditer(r"<value>([^<]*)</value>", resx.read_text(encoding="utf-8")):
+                values.add(m.group(1))
+    if values:
+        titles = getattr(actions, "_MESSAGE_BOX_TITLES", None)
+        if not titles:
+            failures.append("actions.py: _MESSAGE_BOX_TITLES is missing; open_library_editor cannot exclude message boxes")
+        else:
+            unknown = sorted(t for t in titles if t not in values)
+            if unknown:
+                failures.append(f"actions.py: _MESSAGE_BOX_TITLES has captions that are not resource values: {unknown}")
+            # Captions the app passes most often to aw.b(); none may be missing.
+            for required in ("Notice", "Warning", "Confirm", "Validation Failed", "Are You Sure?", "Save Job", "Delete Rows"):
+                if required not in titles:
+                    failures.append(f"actions.py: _MESSAGE_BOX_TITLES is missing the caption {required!r}")
+            if not hasattr(actions, "_is_message_box_title") or not actions._is_message_box_title("  Notice  "):
+                failures.append("actions.py: _is_message_box_title must strip and match message-box captions")
+
     # The permanent-delete confirmation is matched exactly on the message so an
     # unrelated Warning/Notice is never answered on an irreversible delete.
     if not hasattr(actions, "_is_expected_confirmation"):
         failures.append("actions.py: _is_expected_confirmation is missing; permanent delete would answer any Warning")
     else:
-        # Observed dialog text on 15.0.7.0 (regression-20261224-104502 action_required payload).
+        # Observed dialog text on 15.0.7.0 (regression-20261224-104502-15472 action_required payload).
         expected = "Permanently delete selected jobs?"
         if getattr(actions, "_PERMANENT_DELETE_CONFIRM", None) != expected:
             failures.append("actions.py: _PERMANENT_DELETE_CONFIRM must be the observed 'Permanently delete selected jobs?'")

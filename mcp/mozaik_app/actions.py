@@ -892,7 +892,7 @@ def _move_job_category(session: Session, job_id: str, target: str) -> dict:
 # Observed confirmation for Trash > Delete on 15.0.7.0: a "Notice" dialog whose
 # message is MozaikData.MessageBoxText.resx PermanentlyDeleteSelectedJobs (the
 # row-select form; the single-job "PermanentlyDelete0" text is not what this path
-# shows). Captured by the action_required payload in regression-20261224-104502.
+# shows). Captured by the action_required payload in regression-20261224-104502-15472.
 _PERMANENT_DELETE_CONFIRM = "Permanently delete selected jobs?"
 
 
@@ -2940,10 +2940,25 @@ _LIBRARY_MENU_ITEMS = {
     "edge_assignments": "Edge Assignments...",
 }
 
-# Captions the application uses for message boxes (MozaikData.MessageBoxText.resx).
-# No library editor is titled with one of these, so they identify a prompt that may
-# be sitting on top of an editor rather than the editor itself.
-_MESSAGE_BOX_TITLES = frozenset({"Notice", "Warning", "Confirm", "Error", "Finished", "Success", "Save?", "Done.", "Complete"})
+# Captions the application uses for message boxes, taken from the first argument of
+# every `aw.b(caption, text, ...)` call in the decompiled sources and resolved through
+# MozaikData.MessageBoxText.resx (Complete comes from DialogText.resx).
+# NOT COVERED: the caption `MessageBoxText._Error` (84 call sites). It is not an entry in
+# either resx and no dialog capture in this tree shows what it renders as, so an _Error
+# box sitting on top of an editor would currently be mistaken for the editor.
+# Evidence for "no library editor is titled with one of these" is static only for the
+# 4 editors whose BAML is in this tree (Materials, Texture Groups, Shapes, Replacement
+# Rules); the other 11 live in the un-extracted Mozaik.dll and are inferred.
+_MESSAGE_BOX_TITLES = frozenset({
+    "Notice", "Warning", "Confirm", "Error", "Finished", "Success", "Save?", "Done.", "Complete",
+    "Validation Failed", "Are You Sure?", "Render", "Reject Edits", "Invalid License", "Save Job",
+    "Delete Rows", "Corrupt CNCMACH File",
+})
+
+
+def _is_message_box_title(title: object) -> bool:
+    """True when a window caption is one of the application's message-box captions."""
+    return (title or "").strip() in _MESSAGE_BOX_TITLES
 
 
 def open_library_editor(session: Session, kind: str, close: bool = True) -> dict:
@@ -2968,7 +2983,7 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
         # is not in this tree to check.
         others = []
         for w in other_windows(session):
-            if (w.get("title") or "").strip() not in _MESSAGE_BOX_TITLES:
+            if not _is_message_box_title(w.get("title")):
                 dlg = w
                 break
             others.append(w)
