@@ -173,31 +173,84 @@ def behavior_failures() -> list[str]:
         actions._require_main = orig_require_main
         actions.menu_command = orig_menu_command
 
-    # Every caption in _MESSAGE_BOX_TITLES must be a real resource value, so the set
-    # cannot drift from what the application shows. _Error is deliberately absent:
-    # it is a caption the app uses (84 call sites) whose rendered text is not in any
-    # resx in this tree, so it is recorded as a known gap rather than guessed.
-    resx_dir = ROOT / "analysis" / "decompiled" / "MozaikDataFull"
-    values: set[str] = set()
-    for resx_name in ("MozaikData.MessageBoxText.resx", "MozaikData.DialogText.resx"):
-        resx = resx_dir / resx_name
-        if resx.is_file():
-            for m in re.finditer(r"<value>([^<]*)</value>", resx.read_text(encoding="utf-8")):
-                values.add(m.group(1))
-    if values:
-        titles = getattr(actions, "_MESSAGE_BOX_TITLES", None)
-        if not titles:
-            failures.append("actions.py: _MESSAGE_BOX_TITLES is missing; open_library_editor cannot exclude message boxes")
+    # _MESSAGE_BOX_TITLES must match what the application actually shows. Two checks:
+    # (1) always on, no decompiled sources needed: the set exists and holds the captions
+    #     that matter most, including the Save prompt's own caption - a Save Changes? box
+    #     on top of an editor must never be adopted as (and closed as) the editor;
+    # (2) when the decompiled tree is present: every caption passed to aw.b( must be
+    #     covered. A set that is merely "plausible" passes (1); only (2) catches a
+    #     partial set, which is the regression that happened twice here.
+    titles = getattr(actions, "_MESSAGE_BOX_TITLES", None)
+    if not titles:
+        failures.append("actions.py: _MESSAGE_BOX_TITLES is missing; open_library_editor cannot exclude message boxes")
+    else:
+        for required in ("Notice", "Warning", "Confirm", "Error", "Save?", "Save Changes?",
+                         "Validation Failed", "Are You Sure?", "Save Job", "Delete Rows"):
+            if required not in titles:
+                failures.append(f"actions.py: _MESSAGE_BOX_TITLES is missing the caption {required!r}")
+        if not hasattr(actions, "_is_message_box_title") or not actions._is_message_box_title("  Notice  "):
+            failures.append("actions.py: _is_message_box_title must strip and match message-box captions")
         else:
-            unknown = sorted(t for t in titles if t not in values)
+            # The _Error box (84 call sites) renders as "Error" (resource alias); an
+            # earlier note here wrongly recorded it as an unresolvable gap.
+            if not actions._is_message_box_title("Error"):
+                failures.append("actions.py: the _Error message box (renders as 'Error') must be excluded")
+
+    resx_dir = ROOT / "analysis" / "decompiled" / "MozaikDataFull"
+    decompiled = ROOT / "analysis" / "decompiled"
+    if titles and resx_dir.is_dir() and decompiled.is_dir():
+        # Keep the two resource classes separate: Save/Refresh/Done exist in BOTH with
+        # different values (MessageBoxText.Save = "Save?" is a message-box caption,
+        # DialogText.Save = "Save" is a window title). A flat dict silently merges them.
+        by_class: dict[str, dict[str, str]] = {}
+        for cls, resx_name in (("MessageBoxText", "MozaikData.MessageBoxText.resx"),
+                               ("DialogText", "MozaikData.DialogText.resx")):
+            resx = resx_dir / resx_name
+            table: dict[str, str] = {}
+            if resx.is_file():
+                for m in re.finditer(r'<data name="([^"]+)"[^>]*>\s*<value>([^<]*)</value>', resx.read_text(encoding="utf-8")):
+                    table[m.group(1)] = m.group(2)
+            by_class[cls] = table
+        values: set[str] = {v for table in by_class.values() for v in table.values()}
+        if values:
+            literals = {"Deleting Tool Path", "Existing Machine"}  # string literals passed straight to aw.b(
+            unknown = sorted(t for t in titles if t not in values and t not in literals)
             if unknown:
-                failures.append(f"actions.py: _MESSAGE_BOX_TITLES has captions that are not resource values: {unknown}")
-            # Captions the app passes most often to aw.b(); none may be missing.
-            for required in ("Notice", "Warning", "Confirm", "Validation Failed", "Are You Sure?", "Save Job", "Delete Rows"):
-                if required not in titles:
-                    failures.append(f"actions.py: _MESSAGE_BOX_TITLES is missing the caption {required!r}")
-            if not hasattr(actions, "_is_message_box_title") or not actions._is_message_box_title("  Notice  "):
-                failures.append("actions.py: _is_message_box_title must strip and match message-box captions")
+                failures.append(f"actions.py: _MESSAGE_BOX_TITLES has captions that are not resource values or known literals: {unknown}")
+            # Coverage: resolve every aw.b(caption, ...) call site and require it to be excluded.
+            alias = {"_Error": "Error", "_Continue": "Continue"}  # accessors load these keys
+            used: dict[tuple[str, str], int] = {}
+            call_re = re.compile(r'aw\.b\(\s*(MessageBoxText\.(\w+)|DialogText\.(\w+)|"([^"]*)")')
+            for path in decompiled.rglob("*.cs"):
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for m in call_re.finditer(text):
+                    if m.group(2):
+                        used_key = ("MessageBoxText", m.group(2))
+                    elif m.group(3):
+                        used_key = ("DialogText", m.group(3))
+                    else:
+                        used_key = ("", f'"{m.group(4)}"')
+                    used[used_key] = used.get(used_key, 0) + 1
+            uncovered: list[str] = []
+            for (cls, key), count in used.items():
+                text = key.strip('"') if key.startswith('"') else by_class.get(cls, {}).get(key)
+                if key in alias:
+                    text = alias[key]
+                if text is not None and text not in titles:
+                    uncovered.append(f"{key}->{text} (x{count})")
+            if uncovered:
+                failures.append(
+                    "actions.py: _MESSAGE_BOX_TITLES does not cover captions the application passes to aw.b( "
+                    f"({len(uncovered)} missing): {sorted(uncovered)}")
+        else:
+            print("SKIP _MESSAGE_BOX_TITLES resx/call-site coverage check: decompiled sources not present")
+    elif titles:
+        # Expected in the public CI and in a fresh clone (analysis/ is not shipped);
+        # say so instead of passing silently.
+        print("SKIP _MESSAGE_BOX_TITLES resx/call-site coverage check: decompiled sources not present")
 
     # The permanent-delete confirmation is matched exactly on the message so an
     # unrelated Warning/Notice is never answered on an irreversible delete.
@@ -223,6 +276,11 @@ def behavior_failures() -> list[str]:
     notice = {"hwnd": 11, "title": "Notice", "class": "HwndWrapper", "process": "Mozaik.exe"}
     editor = {"hwnd": 12, "title": "Replacement Rules", "class": "HwndWrapper", "process": "Mozaik.exe"}
     save_prompt = {"hwnd": 13, "title": "Save?", "class": "HwndWrapper", "process": "Mozaik.exe"}
+    # The Save prompt's own caption (MessageBoxText.SaveChanges, u5.cs:9298) was missing
+    # from the exclusion set until 2026-12-28; on top of an editor it was adopted as the
+    # editor and closed. Driven first so a regression cannot hide behind the Notice case.
+    save_changes = {"hwnd": 14, "title": "Save Changes?", "class": "HwndWrapper", "process": "Mozaik.exe"}
+    err_box = {"hwnd": 15, "title": "Error", "class": "HwndWrapper", "process": "Mozaik.exe"}
     state = {"windows": [notice, editor]}
     closed: list[str] = []
     invoked: list[str] = []
@@ -249,6 +307,19 @@ def behavior_failures() -> list[str]:
 
         actions.wreq = fake_wreq
         actions.invoke = lambda _s, node_id, **kw: invoked.append(node_id)
+        # Real non-Notice captions that used to slip through: neither may be adopted or closed.
+        for stray, tag in ((save_changes, "Save Changes?"), (err_box, "_Error")):
+            state["windows"] = [stray, editor]
+            try:
+                res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=False)
+                if res.get("windowTitle") != "Replacement Rules":
+                    failures.append(f"actions.py: open_library_editor adopted a {tag} box as the editor")
+            except actions.AppError as ex:
+                failures.append(f"actions.py: open_library_editor rejected the editor when a {tag} box was on top ({ex.code})")
+            if str(stray["hwnd"]) in closed:
+                failures.append(f"actions.py: open_library_editor closed a {tag} box")
+        closed.clear()
+        state["windows"] = [notice, editor]
         try:
             res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
         except actions.AppError as ex:
@@ -363,11 +434,17 @@ def main() -> int:
                         end = idx
                         break
             call = body[m2.start():end + 1]
-            off = ("handle_notices=False" in call) or ("handle_warning=False" in call)
-            default_on = m2.group(1) == "wait_for_window" or "handle_warning=True" in call
-            if default_on and not off:
+            # wait_for_window(handle_notices=False) really switches its auto-answer off.
+            # _wait_tree_ready does NOT: it calls handle_auto_prompts on every loop
+            # regardless of handle_warning (that flag only gates the Warning branch),
+            # so it is banned outright in a visible-only tool.
+            if m2.group(1) == "_wait_tree_ready":
                 line = actions.count("\n", 0, m.start() + m2.start()) + 1
-                failures.append(f"actions.py:{line}: visible-only {m.group(1)} calls {m2.group(1)} with default prompt handling (auto-answers Save/Warning)")
+                failures.append(f"actions.py:{line}: visible-only {m.group(1)} calls _wait_tree_ready, which always auto-answers Save prompts")
+                continue
+            if "handle_notices=False" not in call:
+                line = actions.count("\n", 0, m.start() + m2.start()) + 1
+                failures.append(f"actions.py:{line}: visible-only {m.group(1)} calls wait_for_window without handle_notices=False (auto-answers Save/Warning)")
     # No tool may adopt a window as a dialog just because other_windows() listed it
     # first: that is the "only checkbox in the window" heuristic in another shape, and
     # the tool then acts on (and closes) whatever window happened to be on top.

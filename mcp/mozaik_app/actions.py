@@ -2940,24 +2940,43 @@ _LIBRARY_MENU_ITEMS = {
     "edge_assignments": "Edge Assignments...",
 }
 
-# Captions the application uses for message boxes, taken from the first argument of
-# every `aw.b(caption, text, ...)` call in the decompiled sources and resolved through
-# MozaikData.MessageBoxText.resx (Complete comes from DialogText.resx).
-# NOT COVERED: the caption `MessageBoxText._Error` (84 call sites). It is not an entry in
-# either resx and no dialog capture in this tree shows what it renders as, so an _Error
-# box sitting on top of an editor would currently be mistaken for the editor.
+# Captions the application uses for message boxes: the first argument of every
+# `aw.b(caption, text, ...)` call in the decompiled sources, resolved to the text the
+# user sees. 47 of the 48 distinct captions are covered; the one left out is the
+# closure at gj.cs:85 whose caption is supplied by its caller.
+# Resolution: most are MozaikData.MessageBoxText.resx values; Render, Reject Edits,
+# Complete and Continue are MozaikData.DialogText.resx values; `_Error` and `_Continue`
+# are resource ALIASES (the accessor loads the key "Error" / "Continue"), so they render
+# as "Error" and "Continue" - confirmed by reading the embedded
+# MozaikData.MessageBoxText.resources stream (Error = 'Error').
 # Evidence for "no library editor is titled with one of these" is static only for the
 # 4 editors whose BAML is in this tree (Materials, Texture Groups, Shapes, Replacement
-# Rules); the other 11 live in the un-extracted Mozaik.dll and are inferred.
+# Rules); the other 11 live in the un-extracted Mozaik.dll and are inferred. Captions
+# are matched in English only; a localized UI (e.g. fr "Erreur") is not covered.
 _MESSAGE_BOX_TITLES = frozenset({
-    "Notice", "Warning", "Confirm", "Error", "Finished", "Success", "Save?", "Done.", "Complete",
-    "Validation Failed", "Are You Sure?", "Render", "Reject Edits", "Invalid License", "Save Job",
-    "Delete Rows", "Corrupt CNCMACH File",
+    # MessageBoxText.resx
+    "Notice", "Warning", "Confirm", "Error", "Finished", "Success", "Save?", "Done.",
+    "Validation Failed", "Are You Sure?", "Invalid License", "Save Job", "Delete Rows",
+    "Corrupt CNCMACH File", "Print Error", "Account Issue", "AI Render", "Computer Issue",
+    "Need Point", "Clear Operations", "Re-GCode?", "Download Error", "Cyncly Account",
+    "Clear Walls", "Run Full Backup?", "Want to Delete Formulas?", "Operation Details",
+    "License Required", "Clear Completed Status", "Save Changes?", "Import Successful",
+    "Deleting Machine", "Close Job Required", "Machine Changes", "Delete Files?", "Email",
+    "Copy Complete", "Restart?", "Placement Conflict", "Close Program",
+    "Sketchup Launch Error", "Refresh?", "Restart Required", "Delete Previous",
+    # DialogText.resx
+    "Render", "Reject Edits", "Complete", "Continue",
+    # string literals passed directly to aw.b(
+    "Deleting Tool Path", "Existing Machine",
 })
 
 
 def _is_message_box_title(title: object) -> bool:
-    """True when a window caption is one of the application's message-box captions."""
+    """True when a window caption is one of the application's message-box captions.
+
+    Case-sensitive and English-only: the app sets `base.Title` to the resource text
+    verbatim, but a localized UI would use different captions and is not matched.
+    """
     return (title or "").strip() in _MESSAGE_BOX_TITLES
 
 
