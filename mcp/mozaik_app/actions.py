@@ -2940,34 +2940,24 @@ _LIBRARY_MENU_ITEMS = {
     "edge_assignments": "Edge Assignments...",
 }
 
-# Captions the application uses for message boxes: the first argument of every
-# `aw.b(caption, text, ...)` call in the decompiled sources, resolved to the text the
-# user sees. 47 of the 48 distinct captions are covered; the one left out is the
-# closure at gj.cs:85 whose caption is supplied by its caller.
-# Resolution: most are MozaikData.MessageBoxText.resx values; Render, Reject Edits,
-# Complete and Continue are MozaikData.DialogText.resx values; `_Error` and `_Continue`
-# are resource ALIASES (the accessor loads the key "Error" / "Continue"), so they render
-# as "Error" and "Continue" - confirmed by reading the embedded
-# MozaikData.MessageBoxText.resources stream (Error = 'Error').
-# Evidence for "no library editor is titled with one of these" is static only for the
-# 4 editors whose BAML is in this tree (Materials, Texture Groups, Shapes, Replacement
-# Rules); the other 11 live in the un-extracted Mozaik.dll and are inferred. Captions
-# are matched in English only; a localized UI (e.g. fr "Erreur") is not covered.
+# Prefilter for common message-box captions, used ONLY to avoid UIA round-trips on
+# obvious prompts while waiting for a library editor. This set is NOT claimed to cover
+# every caption the application can show (IL scans show many more captions exist, and
+# some are formatted dynamically). Editor safety does NOT depend on this set; it comes
+# from two structural rules in open_library_editor:
+#   1. windows that already existed before the menu click are never adopted (by hwnd);
+#   2. a candidate must not expose MessageTextBox (the message-box form `av` control).
+# Fact (observed): all 15 library editor BAMLs read from the embedded resources of
+# Mozaik.dll / MozaikData.dll (Mozaik.g.resources / MozaikData.g.resources) lack
+# MessageTextBox, while MozaikData messageboxdialog.baml has it. None of the 15 editors'
+# BAML titles or Window.set_Title strings equals any member of this set.
+# Caption matching is English-only and case-sensitive.
 _MESSAGE_BOX_TITLES = frozenset({
-    # MessageBoxText.resx
-    "Notice", "Warning", "Confirm", "Error", "Finished", "Success", "Save?", "Done.",
-    "Validation Failed", "Are You Sure?", "Invalid License", "Save Job", "Delete Rows",
-    "Corrupt CNCMACH File", "Print Error", "Account Issue", "AI Render", "Computer Issue",
-    "Need Point", "Clear Operations", "Re-GCode?", "Download Error", "Cyncly Account",
-    "Clear Walls", "Run Full Backup?", "Want to Delete Formulas?", "Operation Details",
-    "License Required", "Clear Completed Status", "Save Changes?", "Import Successful",
-    "Deleting Machine", "Close Job Required", "Machine Changes", "Delete Files?", "Email",
-    "Copy Complete", "Restart?", "Placement Conflict", "Close Program",
-    "Sketchup Launch Error", "Refresh?", "Restart Required", "Delete Previous",
-    # DialogText.resx
-    "Render", "Reject Edits", "Complete", "Continue",
-    # string literals passed directly to aw.b(
-    "Deleting Tool Path", "Existing Machine",
+    "Notice", "Warning", "Confirm", "Error", "Finished", "Success", "Save?", "Save",
+    "Save Changes?", "Save Changes", "Validation Failed", "Are You Sure?", "Invalid License",
+    "Save Job", "Delete Rows", "Login Failed", "Sorry...", "No Room", "Delete?",
+    "Continue Print", "Device Configuration Invalid", "Device Configuration Missing",
+    "Export File Location Missing", "Close Job Required", "License Required",
 })
 
 
@@ -2987,25 +2977,33 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
     label = _LIBRARY_MENU_ITEMS.get((kind or "").strip().lower())
     if not label:
         raise AppError("invalid_argument", f"unknown library kind {kind!r}", {"kinds": sorted(_LIBRARY_MENU_ITEMS)})
+    # Snapshot windows BEFORE opening the menu: any prompt already on screen (whatever
+    # its caption, including captions never seen before) belongs to the pre-existing
+    # state and must never be adopted as (or closed as) the library editor.
+    before_hwnds = {w.get("hwnd") for w in windows(session)}
     menu_command(session, ["Libraries", label])
     dlg = None
     others: list[dict] = []
     deadline = time.time() + 15
     while time.time() < deadline:
-        # An editor is any Mozaik window other than the main one and other than an
-        # information/decision message box. Message-box captions are a small fixed
-        # set of resource strings (MozaikData.MessageBoxText.resx), and no library
-        # editor uses one as its title, so a Notice on top is never adopted (nor
-        # closed by the `finally` below). The check is on the title, which costs no
-        # UIA round-trips; it must NOT be "has Cancel_Button" because at least
-        # replacementrulesdialog.baml has no Cancel button, and most editors' BAML
-        # is not in this tree to check.
         others = []
         for w in other_windows(session):
-            if not _is_message_box_title(w.get("title")):
-                dlg = w
-                break
-            others.append(w)
+            if w.get("hwnd") in before_hwnds:
+                # Existed before the menu click (pre-existing prompt or stale dialog).
+                others.append(w)
+                continue
+            if _is_message_box_title(w.get("title")):
+                # Known async prompt caption (prefilter avoids a UIA call).
+                others.append(w)
+                continue
+            # Structural check that works for ANY caption, including dynamic ones and
+            # captions absent from _MESSAGE_BOX_TITLES: message boxes (`av`) expose
+            # MessageTextBox; all 15 library editors' BAMLs lack it (verified 15/15).
+            if find_elements(session, window_hwnd=str(w["hwnd"]), automation_id="MessageTextBox", max_results=1):
+                others.append(w)
+                continue
+            dlg = w
+            break
         if dlg:
             break
         time.sleep(0.4)

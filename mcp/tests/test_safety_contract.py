@@ -174,84 +174,47 @@ def behavior_failures() -> list[str]:
         actions._require_main = orig_require_main
         actions.menu_command = orig_menu_command
 
-    # _MESSAGE_BOX_TITLES must match what the application actually shows. Two checks:
-    # (1) always on, no decompiled sources needed: the set exists and holds the captions
-    #     that matter most, including the Save prompt's own caption - a Save Changes? box
-    #     on top of an editor must never be adopted as (and closed as) the editor;
-    # (2) when the decompiled tree is present: every caption passed to aw.b( must be
-    #     covered. A set that is merely "plausible" passes (1); only (2) catches a
-    #     partial set, which is the regression that happened twice here.
+    # _MESSAGE_BOX_TITLES is a PREFILTER only; editor safety must NOT depend on covering
+    # every caption in the application. An earlier version of this test scanned a partial
+    # .cs subset with a regex and claimed "every caption is covered" - a false assurance
+    # (binary IL has ~1,900 aw.b call sites, the .cs regex saw <30%, and still missed real
+    # captions such as "Save"). What we assert instead:
+    # 1. the prefilter holds the common captions (Notice, Warning, Error, Save...); and
+    # 2. open_library_editor enforces the TWO structural rules that do not need a caption
+    #    list at all: (a) pre-existing hwnds (present before the menu click) are skipped,
+    #    and (b) a candidate exposing MessageTextBox is never adopted.
     titles = getattr(actions, "_MESSAGE_BOX_TITLES", None)
     if not titles:
-        failures.append("actions.py: _MESSAGE_BOX_TITLES is missing; open_library_editor cannot exclude message boxes")
+        failures.append("actions.py: _MESSAGE_BOX_TITLES is missing")
     else:
-        for required in ("Notice", "Warning", "Confirm", "Error", "Save?", "Save Changes?",
-                         "Validation Failed", "Are You Sure?", "Save Job", "Delete Rows"):
+        for required in ("Notice", "Warning", "Error", "Save", "Save?", "Save Changes?", "Confirm"):
             if required not in titles:
-                failures.append(f"actions.py: _MESSAGE_BOX_TITLES is missing the caption {required!r}")
+                failures.append(f"actions.py: _MESSAGE_BOX_TITLES prefilter is missing {required!r}")
         if not hasattr(actions, "_is_message_box_title") or not actions._is_message_box_title("  Notice  "):
-            failures.append("actions.py: _is_message_box_title must strip and match message-box captions")
-        else:
-            # The _Error box (84 call sites) renders as "Error" (resource alias); an
-            # earlier note here wrongly recorded it as an unresolvable gap.
-            if not actions._is_message_box_title("Error"):
-                failures.append("actions.py: the _Error message box (renders as 'Error') must be excluded")
+            failures.append("actions.py: _is_message_box_title must strip and match prefilter captions")
 
-    resx_dir = ROOT / "analysis" / "decompiled" / "MozaikDataFull"
-    decompiled = ROOT / "analysis" / "decompiled"
-    if titles and resx_dir.is_dir() and decompiled.is_dir():
-        # Keep the two resource classes separate: Save/Refresh/Done exist in BOTH with
-        # different values (MessageBoxText.Save = "Save?" is a message-box caption,
-        # DialogText.Save = "Save" is a window title). A flat dict silently merges them.
-        by_class: dict[str, dict[str, str]] = {}
-        for cls, resx_name in (("MessageBoxText", "MozaikData.MessageBoxText.resx"),
-                               ("DialogText", "MozaikData.DialogText.resx")):
-            resx = resx_dir / resx_name
-            table: dict[str, str] = {}
-            if resx.is_file():
-                for m in re.finditer(r'<data name="([^"]+)"[^>]*>\s*<value>([^<]*)</value>', resx.read_text(encoding="utf-8")):
-                    table[m.group(1)] = m.group(2)
-            by_class[cls] = table
-        values: set[str] = {v for table in by_class.values() for v in table.values()}
-        if values:
-            literals = {"Deleting Tool Path", "Existing Machine"}  # string literals passed straight to aw.b(
-            unknown = sorted(t for t in titles if t not in values and t not in literals)
-            if unknown:
-                failures.append(f"actions.py: _MESSAGE_BOX_TITLES has captions that are not resource values or known literals: {unknown}")
-            # Coverage: resolve every aw.b(caption, ...) call site and require it to be excluded.
-            alias = {"_Error": "Error", "_Continue": "Continue"}  # accessors load these keys
-            used: dict[tuple[str, str], int] = {}
-            call_re = re.compile(r'aw\.b\(\s*(MessageBoxText\.(\w+)|DialogText\.(\w+)|"([^"]*)")')
-            for path in decompiled.rglob("*.cs"):
-                try:
-                    text = path.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                for m in call_re.finditer(text):
-                    if m.group(2):
-                        used_key = ("MessageBoxText", m.group(2))
-                    elif m.group(3):
-                        used_key = ("DialogText", m.group(3))
-                    else:
-                        used_key = ("", f'"{m.group(4)}"')
-                    used[used_key] = used.get(used_key, 0) + 1
-            uncovered: list[str] = []
-            for (cls, key), count in used.items():
-                text = key.strip('"') if key.startswith('"') else by_class.get(cls, {}).get(key)
-                if key in alias:
-                    text = alias[key]
-                if text is not None and text not in titles:
-                    uncovered.append(f"{key}->{text} (x{count})")
-            if uncovered:
-                failures.append(
-                    "actions.py: _MESSAGE_BOX_TITLES does not cover captions the application passes to aw.b( "
-                    f"({len(uncovered)} missing): {sorted(uncovered)}")
-        else:
-            print("SKIP _MESSAGE_BOX_TITLES resx/call-site coverage check: decompiled sources not present")
-    elif titles:
-        # Expected in the public CI and in a fresh clone (analysis/ is not shipped);
-        # say so instead of passing silently.
-        print("SKIP _MESSAGE_BOX_TITLES resx/call-site coverage check: decompiled sources not present")
+    olib_node = None
+    for node in ast.parse((APP / "actions.py").read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "open_library_editor":
+            olib_node = node
+            break
+    if olib_node is None:
+        failures.append("actions.py: open_library_editor not found in AST")
+    else:
+        assigns_before = []
+        saw_menu_call = False
+        for stmt in olib_node.body:
+            text = ast.dump(stmt)
+            if not saw_menu_call and "'menu_command'" in text:
+                saw_menu_call = True
+            if not saw_menu_call:
+                assigns_before.append(text)
+        if not saw_menu_call or not any("'before_hwnds'" in a for a in assigns_before):
+            failures.append("actions.py: open_library_editor must assign before_hwnds BEFORE menu_command so pre-existing prompts are never adopted")
+        if not any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "find_elements"
+                   and any(k.arg == "automation_id" and isinstance(k.value, ast.Constant) and k.value.value == "MessageTextBox" for k in c.keywords)
+                   for c in ast.walk(olib_node)):
+            failures.append("actions.py: open_library_editor must exclude candidates exposing MessageTextBox (structural message-box check, works for unknown captions)")
 
     # The permanent-delete confirmation is matched exactly on the message so an
     # unrelated Warning/Notice is never answered on an irreversible delete.
@@ -269,94 +232,146 @@ def behavior_failures() -> list[str]:
             if got is not want:
                 failures.append(f"actions.py: _is_expected_confirmation({msg!r}) returned {got}, expected {want}")
 
-    # open_library_editor must pick the editor by a control it exposes (Cancel_Button),
-    # not the first titled window; a Notice on top must never be adopted (and closed).
-    # The editor is recognised by NOT being a message box, not by a button: at least
-    # replacementrulesdialog.baml has no Cancel_Button, and most editors' BAML is not
-    # in the tree, so any "has button X" rule would be a guess about 13 of 15 kinds.
-    notice = {"hwnd": 11, "title": "Notice", "class": "HwndWrapper", "process": "Mozaik.exe"}
-    editor = {"hwnd": 12, "title": "Replacement Rules", "class": "HwndWrapper", "process": "Mozaik.exe"}
-    save_prompt = {"hwnd": 13, "title": "Save?", "class": "HwndWrapper", "process": "Mozaik.exe"}
-    # The Save prompt's own caption (MessageBoxText.SaveChanges, u5.cs:9298) was missing
-    # from the exclusion set until 2026-12-28; on top of an editor it was adopted as the
-    # editor and closed. Driven first so a regression cannot hide behind the Notice case.
-    save_changes = {"hwnd": 14, "title": "Save Changes?", "class": "HwndWrapper", "process": "Mozaik.exe"}
-    err_box = {"hwnd": 15, "title": "Error", "class": "HwndWrapper", "process": "Mozaik.exe"}
-    state = {"windows": [notice, editor]}
-    closed: list[str] = []
+    # open_library_editor must recognise a library editor WITHOUT relying on a caption
+    # allowlist/blocklist being complete, and must never adopt or close an unrelated
+    # message box - under the DEFAULT close=True (where closing actually runs).
+    # Message-box forms (av / messageboxdialog.baml) expose MessageTextBox; all 15 library
+    # editor BAMLs verified from DLL resources lack it (observed 15/15).
+    EDITOR_TITLE = "Replacements"  # BAML root Title of replacementrulesdialog (DialogText.Replacements)
+
+    def win(hwnd: int, title: str) -> dict:
+        return {"hwnd": hwnd, "title": title, "class": "HwndWrapper", "process": "Mozaik.exe"}
+
+    editor = win(100, EDITOR_TITLE)  # no Cancel_Button on purpose (b3 has OK only in some modes)
+    msg_boxes = {
+        200: win(200, "Notice"),
+        201: win(201, "Save Changes?"),
+        202: win(202, "Save"),
+        203: win(203, "Login Failed"),
+        204: win(204, "Unlisted Dynamic Caption 42"),  # NOT in _MESSAGE_BOX_TITLES on purpose
+    }
+    save_prompt = win(300, "Save?")
+    msg_hwnds = set(msg_boxes)
+
+    state = {"windows": [], "menu_add": [], "dirty": False}
+    closed: list[int] = []
     invoked: list[str] = []
     orig = {name: getattr(actions, name) for name in
             ("windows", "other_windows", "find_elements", "menu_command", "_require_main", "get_tree", "invoke", "wreq")}
     real_time, real_sleep = actions.time.time, actions.time.sleep
+
+    def fake_find(_s, window_hwnd="", automation_id="", max_results=1, **kw):
+        h = int(window_hwnd) if str(window_hwnd).isdigit() else 0
+        if automation_id == "MessageTextBox":
+            return [{"id": f"mtb-{h}"}] if h in msg_hwnds else []
+        if automation_id == "OK_Button" and h == 100:
+            return [{"id": "ok-100"}]
+        if automation_id == "Cancel_Button":
+            return []  # editor has no Cancel_Button -> exercises close_window path
+        return []
+
+    def fake_menu(_s, path, **kw):
+        # Opening the editor appends it AFTER anything already on screen; menu_add simulates
+        # prompts that appear asynchronously as a result of the click.
+        state["windows"] = list(state["windows"]) + list(state["menu_add"]) + [editor]
+        return {"ok": True}
+
+    def fake_wreq(_s, method, timeout=15, **params):
+        if method == "close_window":
+            h = int(params.get("window_hwnd"))
+            closed.append(h)
+            if state["dirty"] and h == 100:
+                state["windows"] = [w for w in state["windows"] if w["hwnd"] != h] + [save_prompt]
+            else:
+                state["windows"] = [w for w in state["windows"] if w["hwnd"] != h]
+        return {}
+
     try:
         actions.windows = lambda _s: list(state["windows"])
         actions.other_windows = lambda _s, **kw: list(state["windows"])
-        # This editor exposes no Cancel_Button on purpose.
-        actions.find_elements = lambda _s, window_hwnd="", automation_id="", max_results=1, **kw: (
-            [{"id": "ok"}] if (automation_id == "OK_Button" and window_hwnd == "12") else [])
-        actions.menu_command = lambda _s, path, **kw: {"ok": True}
+        actions.find_elements = fake_find
+        actions.menu_command = fake_menu
         actions._require_main = lambda _s: {"hwnd": 1}
         actions.get_tree = lambda _s, window_hwnd="", **kw: {"nodes": []}
-
-        def fake_wreq(_s, method, timeout=15, **params):
-            if method == "close_window":
-                closed.append(str(params.get("window_hwnd")))
-                if str(params.get("window_hwnd")) == "12":
-                    # Closing a dirty editor raises Save? and leaves the editor open.
-                    state["windows"] = [notice, editor, save_prompt]
-            return {}
-
         actions.wreq = fake_wreq
         actions.invoke = lambda _s, node_id, **kw: invoked.append(node_id)
-        # Real non-Notice captions that used to slip through: neither may be adopted or closed.
-        for stray, tag in ((save_changes, "Save Changes?"), (err_box, "_Error")):
-            state["windows"] = [stray, editor]
+
+        # 1. Pre-existing message boxes (even with captions NOT in _MESSAGE_BOX_TITLES):
+        #    for every close flag, none may be adopted, none may be closed.
+        for close_flag in (False, True):
+            for hwnd in sorted(msg_hwnds):
+                stray = msg_boxes[hwnd]
+                state["windows"] = [stray]
+                state["menu_add"] = []
+                state["dirty"] = False
+                closed.clear()
+                invoked.clear()
+                try:
+                    res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=close_flag)
+                except actions.AppError as ex:
+                    failures.append(f"actions.py: open_library_editor failed with pre-existing {stray['title']!r} ({ex.code}, close={close_flag})")
+                    continue
+                if res.get("windowTitle") != EDITOR_TITLE:
+                    failures.append(f"actions.py: open_library_editor adopted {res.get('windowTitle')!r} instead of the editor (pre-existing, close={close_flag})")
+                if hwnd in closed or any(f"{hwnd}" in c for c in invoked):
+                    failures.append(f"actions.py: open_library_editor closed pre-existing message box {stray['title']!r} (close={close_flag})")
+                if not any(w["hwnd"] == hwnd for w in state["windows"]):
+                    failures.append(f"actions.py: pre-existing message box {stray['title']!r} disappeared from windows (close={close_flag})")
+
+        # 2. NEW prompts that appear AFTER the click (hwnd not in before_hwnds), including
+        #    captions NOT in _MESSAGE_BOX_TITLES: excluded by MessageTextBox, never closed.
+        for hwnd in (202, 204):
+            state["windows"] = []
+            state["menu_add"] = [msg_boxes[hwnd]]  # appears before the editor in Z-order
+            state["dirty"] = False
+            closed.clear()
             try:
-                res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=False)
-                if res.get("windowTitle") != "Replacement Rules":
-                    failures.append(f"actions.py: open_library_editor adopted a {tag} box as the editor")
+                res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
+                if res.get("windowTitle") != EDITOR_TITLE:
+                    failures.append(f"actions.py: open_library_editor adopted async {msg_boxes[hwnd]['title']!r} (MessageTextBox not excluded)")
+                if hwnd in closed:
+                    failures.append(f"actions.py: open_library_editor closed async message box {msg_boxes[hwnd]['title']!r}")
             except actions.AppError as ex:
-                failures.append(f"actions.py: open_library_editor rejected the editor when a {tag} box was on top ({ex.code})")
-            if str(stray["hwnd"]) in closed:
-                failures.append(f"actions.py: open_library_editor closed a {tag} box")
+                failures.append(f"actions.py: open_library_editor failed with async {msg_boxes[hwnd]['title']!r} present ({ex.code})")
+
+        # 3. Dirty editor: close=True must leave Save? prompt untouched (savePromptLeft).
+        state["windows"] = []
+        state["menu_add"] = []
+        state["dirty"] = True
         closed.clear()
-        state["windows"] = [notice, editor]
-        try:
-            res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
-        except actions.AppError as ex:
-            # An editor without Cancel_Button must still be found; failing here means the
-            # selection rule guesses about a button most editors' BAML cannot confirm.
-            failures.append(f"actions.py: open_library_editor rejected an editor with no Cancel_Button ({ex.code})")
-            res = {}
-        if res and res.get("windowTitle") != "Replacement Rules":
-            failures.append(f"actions.py: open_library_editor adopted {res.get('windowTitle')!r}, expected the editor window")
-        if "11" in closed or "11" in invoked:
-            failures.append("actions.py: open_library_editor closed/invoked a Notice")
-        if res and (not res.get("savePromptLeft") or res.get("closed") is not False):
-            failures.append(f"actions.py: open_library_editor did not report a leftover Save? prompt: {res}")
-        if invoked and any(n in ("yes", "no") for n in invoked):
+        invoked.clear()
+        res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
+        if res.get("savePromptLeft") is not True or res.get("closed") is not False:
+            failures.append(f"actions.py: open_library_editor dirty-editor result wrong: {res}")
+        if any(n in ("yes", "no") for n in invoked):
             failures.append("actions.py: open_library_editor answered the Save? prompt")
-        # Clean editor: closes and reports closed=True.
-        state["windows"] = [editor]
-        actions.wreq = lambda _s, method, timeout=15, **params: (closed.append(str(params.get("window_hwnd"))) if method == "close_window" else None) or (state.__setitem__("windows", []) if method == "close_window" else None) or {}
-        try:
-            res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
-            if res.get("closed") is not True or res.get("savePromptLeft"):
-                failures.append(f"actions.py: open_library_editor clean editor result wrong: {res}")
-        except actions.AppError as ex:
-            failures.append(f"actions.py: open_library_editor rejected a clean editor with no Cancel_Button ({ex.code})")
-        # With only a Notice present the tool must fail with library_dialog_missing, not adopt it.
-        # Fast-forward the clock so the 15s wait does not run for real.
+
+        # 4. Clean editor: closed=True, no savePromptLeft.
+        state["windows"] = []
+        state["dirty"] = False
+        res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
+        if res.get("closed") is not True or res.get("savePromptLeft"):
+            failures.append(f"actions.py: open_library_editor clean-editor result wrong: {res}")
+
+        # 5. Only a pre-existing prompt, no editor opens: must fail library_dialog_missing
+        #    (fast-forward clock so the 15s wait does not run for real) and leave the prompt.
         clock = {"t": 1000.0}
-        state["windows"] = [notice]
+        state["windows"] = [msg_boxes[204]]
+        state["menu_add"] = []
+        state["dirty"] = False
+        closed.clear()
+        # menu_command adds only nothing (editor never opens): temporarily override fake_menu
+        actions.menu_command = lambda _s, path, **kw: {"ok": True}
         actions.time.sleep = lambda _s: clock.__setitem__("t", clock["t"] + 1.0)
         actions.time.time = lambda: clock["t"]
         try:
             actions.open_library_editor(types.SimpleNamespace(mode="visible"), "materials", close=True)
-            failures.append("actions.py: open_library_editor adopted a Notice as the editor")
+            failures.append("actions.py: open_library_editor adopted an unknown pre-existing message box")
         except actions.AppError as ex:
             if ex.code != "library_dialog_missing":
-                failures.append(f"actions.py: open_library_editor notice-only code {ex.code!r}")
+                failures.append(f"actions.py: open_library_editor no-editor code {ex.code!r}")
+        if 204 in closed:
+            failures.append("actions.py: open_library_editor closed an unknown pre-existing message box on failure")
     finally:
         actions.time.time, actions.time.sleep = real_time, real_sleep
         for name, value in orig.items():
@@ -383,28 +398,48 @@ def main() -> int:
     actions = (APP / "actions.py").read_text(encoding="utf-8")
     if re.search(r"len\(boxes\)\s*==\s*1", actions):
         failures.append("actions.py: admin_center must not fall back to a single-checkbox heuristic")
-    for fn in ("set_units", "admin_center"):
-        m = re.search(rf"^def {fn}\(.*?(?=^def |\Z)", actions, re.M | re.S)
-        if not m:
-            failures.append(f"actions.py: {fn} not found")
+    actions_tree = ast.parse(actions)
+
+    def top_fn(name: str) -> ast.FunctionDef | None:
+        for n in actions_tree.body:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name:
+                return n
+        return None
+
+    def called_names(fn: ast.AST) -> set[str]:
+        out: set[str] = set()
+        for c in ast.walk(fn):
+            if isinstance(c, ast.Call):
+                f = c.func
+                if isinstance(f, ast.Name):
+                    out.add(f.id)
+                elif isinstance(f, ast.Attribute):
+                    out.add(f.attr)
+        return out
+
+    for fn_name in ("set_units", "admin_center"):
+        fn_node = top_fn(fn_name)
+        if fn_node is None:
+            failures.append(f"actions.py: {fn_name} not found")
             continue
-        body = m.group(0)
-        if "handle_auto_prompts(" in body:
-            failures.append(f"actions.py: {fn} must not auto-answer Save prompts via handle_auto_prompts")
-        if "handle_info_prompts(" not in body:
-            failures.append(f"actions.py: {fn} must dismiss informational prompts only")
-        if "other_windows(" in body:
-            failures.append(f"actions.py: {fn} must include untitled dialogs via _dialog_candidates")
-        if "_dialog_candidates(" not in body:
-            failures.append(f"actions.py: {fn} must discover dialogs by control ID via _dialog_candidates")
-    auto = re.search(r"^def handle_auto_prompts\(.*?(?=^def |\Z)", actions, re.M | re.S)
-    if not auto or "_handle_info_prompts_once(" not in auto.group(0):
+        names = called_names(fn_node)
+        if "handle_auto_prompts" in names:
+            failures.append(f"actions.py: {fn_name} must not auto-answer Save prompts via handle_auto_prompts")
+        if "handle_info_prompts" not in names:
+            failures.append(f"actions.py: {fn_name} must dismiss informational prompts only")
+        if "other_windows" in names:
+            failures.append(f"actions.py: {fn_name} must include untitled dialogs via _dialog_candidates")
+        if "_dialog_candidates" not in names:
+            failures.append(f"actions.py: {fn_name} must discover dialogs by control ID via _dialog_candidates")
+    auto_node = top_fn("handle_auto_prompts")
+    if auto_node is None or "_handle_info_prompts_once" not in called_names(auto_node):
         failures.append("actions.py: handle_auto_prompts must track handled info prompts independent of message text")
-    radio = re.search(r"^def _radio_selected\(.*?(?=^def |\Z)", actions, re.M | re.S)
-    toggle = re.search(r"^def _toggle_is_on\(.*?(?=^def |\Z)", actions, re.M | re.S)
-    if not radio or "_toggle_is_on(" not in radio.group(0):
+    radio_node = top_fn("_radio_selected")
+    toggle_node = top_fn("_toggle_is_on")
+    if radio_node is None or "_toggle_is_on" not in called_names(radio_node):
         failures.append("actions.py: _radio_selected must treat only UIA ToggleState 1 as selected")
-    if not toggle or "value == 1" not in toggle.group(0) or "return None" not in toggle.group(0):
+    toggle_src = ast.get_source_segment(actions, toggle_node) if toggle_node is not None else ""
+    if not toggle_src or "value == 1" not in toggle_src or "return None" not in toggle_src:
         failures.append("actions.py: _toggle_is_on must map ToggleState 1->True, 0->False, other->None")
     for m in re.finditer(r"bool\(\s*\w+(?:\[[\"']toggle_state[\"']\]|\.get\([\"']toggle_state[\"']\))", actions):
         line = actions.count("\n", 0, m.start()) + 1
