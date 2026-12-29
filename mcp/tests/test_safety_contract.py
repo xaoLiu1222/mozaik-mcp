@@ -6,6 +6,7 @@ activation. The worker RPC surface must not re-introduce those capabilities.
 
 from __future__ import annotations
 
+import ast
 import io
 import re
 import sys
@@ -408,43 +409,43 @@ def main() -> int:
     for m in re.finditer(r"bool\(\s*\w+(?:\[[\"']toggle_state[\"']\]|\.get\([\"']toggle_state[\"']\))", actions):
         line = actions.count("\n", 0, m.start()) + 1
         failures.append(f"actions.py:{line}: bool(toggle_state) treats Indeterminate(2) as checked; use _toggle_is_on")
-    # Class-level rule: every visible-only tool (one that calls require_visible_for_menu)
-    # must not auto-answer Save/Warning prompts. The rule used to be asserted per tool and
-    # siblings drifted; this walks the whole file instead of naming functions.
-    for m in re.finditer(r"^def (\w+)\(.*?(?=^def |\Z)", actions, re.M | re.S):
-        body = m.group(0)
-        if "require_visible_for_menu(" not in body or m.group(1) in ("menu_command",):
+    # Class-level rule: every visible-only tool must not auto-answer Save/Warning prompts.
+    # Uses ast instead of regexes: function boundaries are exact (nested defs included),
+    # string literals containing ")" cannot truncate a call, and handle_notices=False is
+    # matched as an AST keyword rather than a text substring.
+    tree = ast.parse(actions)
+
+    def call_name(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return node.attr
+        return None
+
+    for fn in (n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call)]
+        guarded = any(call_name(c.func) == "require_visible_for_menu" for c in calls)
+        if not guarded or fn.name == "menu_command":
             continue
-        for banned, label in (("handle_auto_prompts(", "handle_auto_prompts"),
-                              ("_drain_prompts(session)", "_drain_prompts(info_only=False)")):
-            if banned in body:
-                line = actions.count("\n", 0, m.start() + body.index(banned)) + 1
-                failures.append(f"actions.py:{line}: visible-only {m.group(1)} must not call {label} (auto-answers Save/Warning)")
-        # Indirect form: wait_for_window()/_wait_tree_ready() auto-answer prompts by default,
-        # so a visible-only tool may only call them with the auto-answer switched off.
-        for m2 in re.finditer(r"\b(wait_for_window|_wait_tree_ready)\(", body):
-            # Take the call up to the matching close paren so nested parens in a lambda do not cut it short.
-            depth, end = 0, m2.start()
-            for idx in range(m2.end() - 1, len(body)):
-                if body[idx] == "(":
-                    depth += 1
-                elif body[idx] == ")":
-                    depth -= 1
-                    if depth == 0:
-                        end = idx
-                        break
-            call = body[m2.start():end + 1]
-            # wait_for_window(handle_notices=False) really switches its auto-answer off.
-            # _wait_tree_ready does NOT: it calls handle_auto_prompts on every loop
-            # regardless of handle_warning (that flag only gates the Warning branch),
-            # so it is banned outright in a visible-only tool.
-            if m2.group(1) == "_wait_tree_ready":
-                line = actions.count("\n", 0, m.start() + m2.start()) + 1
-                failures.append(f"actions.py:{line}: visible-only {m.group(1)} calls _wait_tree_ready, which always auto-answers Save prompts")
-                continue
-            if "handle_notices=False" not in call:
-                line = actions.count("\n", 0, m.start() + m2.start()) + 1
-                failures.append(f"actions.py:{line}: visible-only {m.group(1)} calls wait_for_window without handle_notices=False (auto-answers Save/Warning)")
+        for c in calls:
+            name = call_name(c.func)
+            if name in ("handle_auto_prompts",):
+                failures.append(f"actions.py:{c.lineno}: visible-only {fn.name} must not call {name} (auto-answers Save/Warning)")
+            elif name == "_drain_prompts":
+                kw = next((k for k in c.keywords if k.arg == "info_only"), None)
+                if not (kw is not None and isinstance(kw.value, ast.Constant) and kw.value.value is True):
+                    failures.append(f"actions.py:{c.lineno}: visible-only {fn.name} calls _drain_prompts without info_only=True")
+            elif name == "_wait_tree_ready":
+                # _wait_tree_ready calls handle_auto_prompts on every loop regardless of
+                # handle_warning, so it has no "safe" form for a visible-only tool.
+                failures.append(f"actions.py:{c.lineno}: visible-only {fn.name} calls _wait_tree_ready, which always auto-answers Save prompts")
+            elif name == "wait_for_window":
+                # Only a literal `handle_notices=False` is accepted. A dynamic expression
+                # such as `handle_notices=bool(0)` would also work at runtime, but it is
+                # rejected conservatively: a safety check should not have to evaluate code.
+                kw = next((k for k in c.keywords if k.arg == "handle_notices"), None)
+                if not (kw is not None and isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                    failures.append(f"actions.py:{c.lineno}: visible-only {fn.name} calls wait_for_window without handle_notices=False (auto-answers Save/Warning)")
     # No tool may adopt a window as a dialog just because other_windows() listed it
     # first: that is the "only checkbox in the window" heuristic in another shape, and
     # the tool then acts on (and closes) whatever window happened to be on top.
