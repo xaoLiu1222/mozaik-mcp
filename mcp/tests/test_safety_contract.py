@@ -174,24 +174,28 @@ def behavior_failures() -> list[str]:
         actions._require_main = orig_require_main
         actions.menu_command = orig_menu_command
 
-    # _MESSAGE_BOX_TITLES is a PREFILTER only; editor safety must NOT depend on covering
-    # every caption in the application. An earlier version of this test scanned a partial
-    # .cs subset with a regex and claimed "every caption is covered" - a false assurance
-    # (binary IL has ~1,900 aw.b call sites, the .cs regex saw <30%, and still missed real
-    # captions such as "Save"). What we assert instead:
-    # 1. the prefilter holds the common captions (Notice, Warning, Error, Save...); and
-    # 2. open_library_editor enforces the TWO structural rules that do not need a caption
-    #    list at all: (a) pre-existing hwnds (present before the menu click) are skipped,
-    #    and (b) a candidate exposing MessageTextBox is never adopted.
-    titles = getattr(actions, "_MESSAGE_BOX_TITLES", None)
-    if not titles:
-        failures.append("actions.py: _MESSAGE_BOX_TITLES is missing")
+    # open_library_editor identifies editors POSITIVELY by the expected root AutomationId
+    # (BAML root x:Name), not by negative exclusion of prompts. Static contract checks:
+    # 1. every library menu kind has its own unique root AutomationId mapping;
+    # 2. candidate adoption compares root AutomationId against expected_root_id;
+    # 3. before_hwnds is assigned before menu_command is called (lineno comparison);
+    # 4. close is posted non-blockingly (non_blocking=True) so Save? cannot wedge worker.
+    root_ids = getattr(actions, "_LIBRARY_EDITOR_ROOT_IDS", None)
+    menu_items = getattr(actions, "_LIBRARY_MENU_ITEMS", {})
+    if not root_ids:
+        failures.append("actions.py: _LIBRARY_EDITOR_ROOT_IDS missing (positive root AutomationId map required)")
     else:
-        for required in ("Notice", "Warning", "Error", "Save", "Save?", "Save Changes?", "Confirm"):
-            if required not in titles:
-                failures.append(f"actions.py: _MESSAGE_BOX_TITLES prefilter is missing {required!r}")
-        if not hasattr(actions, "_is_message_box_title") or not actions._is_message_box_title("  Notice  "):
-            failures.append("actions.py: _is_message_box_title must strip and match prefilter captions")
+        if set(root_ids) != set(menu_items):
+            failures.append(f"actions.py: _LIBRARY_EDITOR_ROOT_IDS keys differ from _LIBRARY_MENU_ITEMS (missing {set(menu_items) - set(root_ids)}, extra {set(root_ids) - set(menu_items)})")
+        if len(set(root_ids.values())) != len(root_ids):
+            failures.append("actions.py: _LIBRARY_EDITOR_ROOT_IDS values must be unique per kind")
+
+    def _call_func_name(node: ast.AST) -> str:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return node.attr
+        return ""
 
     olib_node = None
     for node in ast.parse((APP / "actions.py").read_text(encoding="utf-8")).body:
@@ -201,20 +205,30 @@ def behavior_failures() -> list[str]:
     if olib_node is None:
         failures.append("actions.py: open_library_editor not found in AST")
     else:
-        assigns_before = []
-        saw_menu_call = False
-        for stmt in olib_node.body:
-            text = ast.dump(stmt)
-            if not saw_menu_call and "'menu_command'" in text:
-                saw_menu_call = True
-            if not saw_menu_call:
-                assigns_before.append(text)
-        if not saw_menu_call or not any("'before_hwnds'" in a for a in assigns_before):
-            failures.append("actions.py: open_library_editor must assign before_hwnds BEFORE menu_command so pre-existing prompts are never adopted")
-        if not any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "find_elements"
-                   and any(k.arg == "automation_id" and isinstance(k.value, ast.Constant) and k.value.value == "MessageTextBox" for k in c.keywords)
-                   for c in ast.walk(olib_node)):
-            failures.append("actions.py: open_library_editor must exclude candidates exposing MessageTextBox (structural message-box check, works for unknown captions)")
+        hwnd_assigns = [
+            n.lineno for n in ast.walk(olib_node)
+            if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "before_hwnds" for t in n.targets)
+        ]
+        menu_lines = [
+            n.lineno for n in ast.walk(olib_node)
+            if isinstance(n, ast.Call) and _call_func_name(n.func) == "menu_command"
+        ]
+        if not hwnd_assigns or not menu_lines or min(hwnd_assigns) > min(menu_lines):
+            failures.append("actions.py: open_library_editor must assign before_hwnds BEFORE menu_command (line order)")
+        if not any(
+            isinstance(n, ast.Compare) and any(isinstance(op, ast.Eq) for op in n.ops)
+            and any(isinstance(x, ast.Name) and x.id == "expected_root_id" for x in ([n.left] + list(n.comparators)))
+            for n in ast.walk(olib_node)
+        ):
+            failures.append("actions.py: open_library_editor must adopt a candidate only when root AutomationId equals expected_root_id")
+        nonblocking_posts = [
+            c for c in ast.walk(olib_node)
+            if isinstance(c, ast.Call) and _call_func_name(c.func) == "wreq"
+            and any(k.arg == "non_blocking" and isinstance(k.value, ast.Constant) and k.value.value is True for k in c.keywords)
+        ]
+        if not nonblocking_posts:
+            failures.append("actions.py: open_library_editor must close via close_window(..., non_blocking=True) so Save? prompts cannot block the worker")
+
 
     # The permanent-delete confirmation is matched exactly on the message so an
     # unrelated Warning/Notice is never answered on an irreversible delete.
@@ -232,146 +246,159 @@ def behavior_failures() -> list[str]:
             if got is not want:
                 failures.append(f"actions.py: _is_expected_confirmation({msg!r}) returned {got}, expected {want}")
 
-    # open_library_editor must recognise a library editor WITHOUT relying on a caption
-    # allowlist/blocklist being complete, and must never adopt or close an unrelated
-    # message box - under the DEFAULT close=True (where closing actually runs).
-    # Message-box forms (av / messageboxdialog.baml) expose MessageTextBox; all 15 library
-    # editor BAMLs verified from DLL resources lack it (observed 15/15).
-    EDITOR_TITLE = "Replacements"  # BAML root Title of replacementrulesdialog (DialogText.Replacements)
+    # open_library_editor positive root-AutomationId selection, non-blocking close and
+    # prompt reporting - stateful mock where hwnd -> window + control tree.
+    EDITOR_TITLE = "Missing Material Replacements"  # runtime Title of replacement_rules (b3 ctor)
+    EDITOR_ROOT = actions._LIBRARY_EDITOR_ROOT_IDS["replacement_rules"]
 
-    def win(hwnd: int, title: str) -> dict:
-        return {"hwnd": hwnd, "title": title, "class": "HwndWrapper", "process": "Mozaik.exe"}
+    def win(hwnd: int, title: str, root_aid: str) -> dict:
+        return {"hwnd": hwnd, "title": title, "root_aid": root_aid, "class": "HwndWrapper", "process": "Mozaik.exe"}
 
-    editor = win(100, EDITOR_TITLE)  # no Cancel_Button on purpose (b3 has OK only in some modes)
-    msg_boxes = {
-        200: win(200, "Notice"),
-        201: win(201, "Save Changes?"),
-        202: win(202, "Save"),
-        203: win(203, "Login Failed"),
-        204: win(204, "Unlisted Dynamic Caption 42"),  # NOT in _MESSAGE_BOX_TITLES on purpose
-    }
-    save_prompt = win(300, "Save?")
-    msg_hwnds = set(msg_boxes)
+    editor = win(100, EDITOR_TITLE, EDITOR_ROOT)
 
-    state = {"windows": [], "menu_add": [], "dirty": False}
-    closed: list[int] = []
-    invoked: list[str] = []
+    state = {"windows": [], "menu_add": [], "dirty": False, "next_hwnd": 500, "fail_probes": 0, "menu_raises": False}
+    closed_posts: list[int] = []
+    invoked_automation_ids: list[str] = []
+    node_automation: dict[str, str] = {}
     orig = {name: getattr(actions, name) for name in
             ("windows", "other_windows", "find_elements", "menu_command", "_require_main", "get_tree", "invoke", "wreq")}
     real_time, real_sleep = actions.time.time, actions.time.sleep
 
-    def fake_find(_s, window_hwnd="", automation_id="", max_results=1, **kw):
-        h = int(window_hwnd) if str(window_hwnd).isdigit() else 0
-        if automation_id == "MessageTextBox":
-            return [{"id": f"mtb-{h}"}] if h in msg_hwnds else []
-        if automation_id == "OK_Button" and h == 100:
-            return [{"id": "ok-100"}]
-        if automation_id == "Cancel_Button":
-            return []  # editor has no Cancel_Button -> exercises close_window path
-        return []
-
-    def fake_menu(_s, path, **kw):
-        # Opening the editor appends it AFTER anything already on screen; menu_add simulates
-        # prompts that appear asynchronously as a result of the click.
-        state["windows"] = list(state["windows"]) + list(state["menu_add"]) + [editor]
-        return {"ok": True}
+    def _register_nodes(hwnd: int, root_aid: str) -> list[dict]:
+        nodes = [{"id": f"root-{hwnd}", "automation_id": root_aid, "control_type": "Window", "name": ""}]
+        node_automation[f"root-{hwnd}"] = root_aid
+        if root_aid != "MyMessageBoxDialog":
+            nodes.append({"id": f"ok-{hwnd}", "automation_id": "OK_Button", "control_type": "Button", "name": "OK", "enabled": True})
+            node_automation[f"ok-{hwnd}"] = "OK_Button"
+        else:
+            nodes.append({"id": f"mtb-{hwnd}", "automation_id": "MessageTextBox", "control_type": "Edit", "name": ""})
+            nodes.append({"id": f"yes-{hwnd}", "automation_id": "Yes_Button", "control_type": "Button", "name": "Yes"})
+            node_automation[f"mtb-{hwnd}"] = "MessageTextBox"
+            node_automation[f"yes-{hwnd}"] = "Yes_Button"
+        return nodes
 
     def fake_wreq(_s, method, timeout=15, **params):
-        if method == "close_window":
+        if method == "list_windows":
+            return {"windows": list(state["windows"])}
+        if method == "get_tree":
             h = int(params.get("window_hwnd"))
-            closed.append(h)
+            wobj = next((w for w in state["windows"] if w["hwnd"] == h), None)
+            if wobj is None:
+                raise actions.AppError("ui_error", "window gone", {})
+            if params.get("max_depth") == 0:
+                if state["fail_probes"] > 0:
+                    state["fail_probes"] -= 1
+                    raise actions.AppError("worker_timeout", "probe timed out", {})
+                return {"nodes": [{"id": f"root-{h}", "automation_id": wobj["root_aid"], "control_type": "Window", "name": wobj["title"]}]}
+            return {"nodes": _register_nodes(h, wobj["root_aid"])}
+        if method == "close_window":
+            if not params.get("non_blocking"):
+                failures.append("actions.py: open_library_editor used BLOCKING close_window (worker hangs on Save?)")
+            h = int(params.get("window_hwnd"))
+            closed_posts.append(h)
             if state["dirty"] and h == 100:
-                state["windows"] = [w for w in state["windows"] if w["hwnd"] != h] + [save_prompt]
+                state["next_hwnd"] += 1
+                sp = win(state["next_hwnd"], "Save?", "MyMessageBoxDialog")
+                if not any(w["title"] == "Save?" and w["root_aid"] == "MyMessageBoxDialog" for w in state["windows"]):
+                    state["windows"].append(sp)
             else:
                 state["windows"] = [w for w in state["windows"] if w["hwnd"] != h]
+            return {"ok": True}
+        return {}
+
+    def fake_menu(_s, path, **kw):
+        state["windows"] = list(state["windows"]) + [w for w in state["menu_add"] if w not in state["windows"]] + [editor]
+        return {"ok": True}
+
+    def fake_invoke(_s, node_id, **kw):
+        invoked_automation_ids.append(node_automation.get(node_id, node_id))
         return {}
 
     try:
         actions.windows = lambda _s: list(state["windows"])
         actions.other_windows = lambda _s, **kw: list(state["windows"])
-        actions.find_elements = fake_find
         actions.menu_command = fake_menu
         actions._require_main = lambda _s: {"hwnd": 1}
-        actions.get_tree = lambda _s, window_hwnd="", **kw: {"nodes": []}
+        actions.get_tree = lambda _s, window_hwnd="", **kw: fake_wreq(_s, "get_tree", window_hwnd=window_hwnd, **kw)
         actions.wreq = fake_wreq
-        actions.invoke = lambda _s, node_id, **kw: invoked.append(node_id)
+        actions.invoke = fake_invoke
+        actions.find_elements = lambda _s, **kw: []
 
-        # 1. Pre-existing message boxes (even with captions NOT in _MESSAGE_BOX_TITLES):
-        #    for every close flag, none may be adopted, none may be closed.
-        for close_flag in (False, True):
-            for hwnd in sorted(msg_hwnds):
-                stray = msg_boxes[hwnd]
-                state["windows"] = [stray]
-                state["menu_add"] = []
-                state["dirty"] = False
-                closed.clear()
-                invoked.clear()
-                try:
-                    res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=close_flag)
-                except actions.AppError as ex:
-                    failures.append(f"actions.py: open_library_editor failed with pre-existing {stray['title']!r} ({ex.code}, close={close_flag})")
-                    continue
-                if res.get("windowTitle") != EDITOR_TITLE:
-                    failures.append(f"actions.py: open_library_editor adopted {res.get('windowTitle')!r} instead of the editor (pre-existing, close={close_flag})")
-                if hwnd in closed or any(f"{hwnd}" in c for c in invoked):
-                    failures.append(f"actions.py: open_library_editor closed pre-existing message box {stray['title']!r} (close={close_flag})")
-                if not any(w["hwnd"] == hwnd for w in state["windows"]):
-                    failures.append(f"actions.py: pre-existing message box {stray['title']!r} disappeared from windows (close={close_flag})")
-
-        # 2. NEW prompts that appear AFTER the click (hwnd not in before_hwnds), including
-        #    captions NOT in _MESSAGE_BOX_TITLES: excluded by MessageTextBox, never closed.
-        for hwnd in (202, 204):
+        # A. Non-editor NEW windows without MessageTextBox (chooser, progress) must NEVER
+        #    be adopted or closed - only the window with the matching root AutomationId.
+        for decoy_title in ("Select Operation", "Initializing MultiPrint", "Some Tool Palette"):
+            decoy = win(400, decoy_title, "MyChoiceDialog")
             state["windows"] = []
-            state["menu_add"] = [msg_boxes[hwnd]]  # appears before the editor in Z-order
+            state["menu_add"] = [decoy]
             state["dirty"] = False
-            closed.clear()
-            try:
-                res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
-                if res.get("windowTitle") != EDITOR_TITLE:
-                    failures.append(f"actions.py: open_library_editor adopted async {msg_boxes[hwnd]['title']!r} (MessageTextBox not excluded)")
-                if hwnd in closed:
-                    failures.append(f"actions.py: open_library_editor closed async message box {msg_boxes[hwnd]['title']!r}")
-            except actions.AppError as ex:
-                failures.append(f"actions.py: open_library_editor failed with async {msg_boxes[hwnd]['title']!r} present ({ex.code})")
+            state["fail_probes"] = 0
+            closed_posts.clear()
+            res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
+            if res.get("windowTitle") != EDITOR_TITLE or 400 in closed_posts:
+                failures.append(f"actions.py: open_library_editor adopted or closed non-editor window {decoy_title!r}: res={res}, closed={closed_posts}")
 
-        # 3. Dirty editor: close=True must leave Save? prompt untouched (savePromptLeft).
+        # B. Pre-existing prompt with unknown title is never adopted/closed, under both close flags.
+        pre_prompt = win(600, "Unlisted Pre-existing Prompt 999", "MyMessageBoxDialog")
+        for cf in (False, True):
+            state["windows"] = [pre_prompt]
+            state["menu_add"] = []
+            state["dirty"] = False
+            closed_posts.clear()
+            res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=cf)
+            if res.get("windowTitle") != EDITOR_TITLE or 600 in closed_posts:
+                failures.append(f"actions.py: open_library_editor mishandled pre-existing prompt (close={cf}): res={res}, closed={closed_posts}")
+
+        # C. Dirty editor with close=True: non-blocking close reports savePromptLeft, no prompt buttons invoked.
         state["windows"] = []
         state["menu_add"] = []
         state["dirty"] = True
-        closed.clear()
-        invoked.clear()
+        closed_posts.clear()
+        invoked_automation_ids.clear()
         res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
-        if res.get("savePromptLeft") is not True or res.get("closed") is not False:
-            failures.append(f"actions.py: open_library_editor dirty-editor result wrong: {res}")
-        if any(n in ("yes", "no") for n in invoked):
-            failures.append("actions.py: open_library_editor answered the Save? prompt")
+        if res.get("closed") is not False or res.get("savePromptLeft") is not True or res.get("editorStillOpen") is not True:
+            failures.append(f"actions.py: dirty-editor close result wrong: {res}")
+        if any(aid in ("Yes_Button", "No_Button", "OK_Button") for aid in invoked_automation_ids):
+            failures.append(f"actions.py: open_library_editor invoked a prompt button: {invoked_automation_ids}")
 
-        # 4. Clean editor: closed=True, no savePromptLeft.
-        state["windows"] = []
+        # D. A PRE-EXISTING unrelated "Save" window must NOT cause a false savePromptLeft.
+        pre_save = win(700, "Save", "MyOtherDialog")
+        state["windows"] = [pre_save]
         state["dirty"] = False
+        closed_posts.clear()
         res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
         if res.get("closed") is not True or res.get("savePromptLeft"):
-            failures.append(f"actions.py: open_library_editor clean-editor result wrong: {res}")
+            failures.append(f"actions.py: pre-existing unrelated Save caused false savePromptLeft: {res}")
+        if 700 in closed_posts:
+            failures.append("actions.py: open_library_editor closed a pre-existing Save window")
 
-        # 5. Only a pre-existing prompt, no editor opens: must fail library_dialog_missing
-        #    (fast-forward clock so the 15s wait does not run for real) and leave the prompt.
-        clock = {"t": 1000.0}
-        state["windows"] = [msg_boxes[204]]
-        state["menu_add"] = []
+        # E. Editor never opens because a NEW blocking prompt appears: code='action_required'.
+        notice = win(800, "Notice", "MyMessageBoxDialog")
+        state["windows"] = []
         state["dirty"] = False
-        closed.clear()
-        # menu_command adds only nothing (editor never opens): temporarily override fake_menu
-        actions.menu_command = lambda _s, path, **kw: {"ok": True}
+        closed_posts.clear()
+        clock = {"t": 1000.0}
+        actions.menu_command = lambda _s, path, **kw: (state.__setitem__("windows", [notice]), {"ok": True})[1]
         actions.time.sleep = lambda _s: clock.__setitem__("t", clock["t"] + 1.0)
         actions.time.time = lambda: clock["t"]
         try:
             actions.open_library_editor(types.SimpleNamespace(mode="visible"), "materials", close=True)
-            failures.append("actions.py: open_library_editor adopted an unknown pre-existing message box")
+            failures.append("actions.py: open_library_editor succeeded when editor never opened (prompt only)")
         except actions.AppError as ex:
-            if ex.code != "library_dialog_missing":
-                failures.append(f"actions.py: open_library_editor no-editor code {ex.code!r}")
-        if 204 in closed:
-            failures.append("actions.py: open_library_editor closed an unknown pre-existing message box on failure")
+            if ex.code != "action_required":
+                failures.append(f"actions.py: blocking prompt gave code {ex.code!r}, expected 'action_required'")
+        if 800 in closed_posts:
+            failures.append("actions.py: open_library_editor closed the blocking prompt on failure")
+        actions.time.time, actions.time.sleep = real_time, real_sleep
+
+        # F. Transient probe failure on candidates must NOT abort the whole tool.
+        state["windows"] = []
+        state["menu_add"] = []
+        state["dirty"] = False
+        state["fail_probes"] = 1
+        actions.menu_command = fake_menu
+        res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
+        if res.get("closed") is not True or res.get("windowTitle") != EDITOR_TITLE:
+            failures.append(f"actions.py: open_library_editor failed after a transient probe error: {res}")
     finally:
         actions.time.time, actions.time.sleep = real_time, real_sleep
         for name, value in orig.items():
@@ -407,15 +434,59 @@ def main() -> int:
         return None
 
     def called_names(fn: ast.AST) -> set[str]:
+        # Walk ONLY statements of this function (do not descend into nested defs/lambdas,
+        # so a dead closure cannot satisfy or violate a top-level requirement).
         out: set[str] = set()
-        for c in ast.walk(fn):
-            if isinstance(c, ast.Call):
-                f = c.func
-                if isinstance(f, ast.Name):
-                    out.add(f.id)
-                elif isinstance(f, ast.Attribute):
-                    out.add(f.attr)
-        return out
+
+        class V(ast.NodeVisitor):
+            def visit_FunctionDef(self, node):
+                if node is fn:
+                    for st in node.body:
+                        self.visit(st)
+                # nested function body is not this function's own code
+
+            def visit_AsyncFunctionDef(self, node):
+                self.visit_FunctionDef(node)
+
+            def visit_Lambda(self, node):
+                pass
+
+        V().visit(fn)
+        # Resolve simple local aliases like `h = handle_auto_prompts; h(session)`
+        aliases: dict[str, str] = {}
+        for n in ast.walk(fn):
+            if isinstance(n, ast.FunctionDef) or isinstance(n, ast.AsyncFunctionDef) or isinstance(n, ast.Lambda):
+                if n is not fn:
+                    continue
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+                f = n.value
+                src = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else None)
+                if src:
+                    aliases[n.targets[0].id] = src
+        # Re-walk direct calls resolving aliases
+        calls_found: list[str] = []
+
+        class V2(ast.NodeVisitor):
+            def visit_FunctionDef(self, node):
+                if node is fn:
+                    for st in node.body:
+                        self.visit(st)
+
+            def visit_AsyncFunctionDef(self, node):
+                self.visit_FunctionDef(node)
+
+            def visit_Lambda(self, node):
+                pass
+
+            def visit_Call(self, node):
+                f = node.func
+                nm = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else None)
+                if nm:
+                    calls_found.append(aliases.get(nm, nm))
+                self.generic_visit(node)
+
+        V2().visit(fn)
+        return set(calls_found)
 
     for fn_name in ("set_units", "admin_center"):
         fn_node = top_fn(fn_name)
@@ -482,20 +553,58 @@ def main() -> int:
                 if not (kw is not None and isinstance(kw.value, ast.Constant) and kw.value.value is False):
                     failures.append(f"actions.py:{c.lineno}: visible-only {fn.name} calls wait_for_window without handle_notices=False (auto-answers Save/Warning)")
     # No tool may adopt a window as a dialog just because other_windows() listed it
-    # first: that is the "only checkbox in the window" heuristic in another shape, and
-    # the tool then acts on (and closes) whatever window happened to be on top.
-    for m in re.finditer(r"=\s*other_windows\([^)\n]*\)\s*\[\s*0\s*\]", actions):
-        line = actions.count("\n", 0, m.start()) + 1
-        failures.append(f"actions.py:{line}: adopting other_windows()[0] as a dialog is positional; confirm the window by a control ID")
+    # first (AST-based: comments/strings never match; catches both `other_windows(s)[0]`
+    # and `w = other_windows(s); x = w[0]`).
+    def _ow_call_name(n: ast.AST) -> str:
+        if isinstance(n, ast.Name):
+            return n.id
+        if isinstance(n, ast.Attribute):
+            return n.attr
+        return ""
+
+    for fn_node in actions_tree.body:
+        if not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        ow_vars = set()
+        for n in ast.walk(fn_node):
+            if isinstance(n, ast.Assign):
+                for t in n.targets:
+                    if isinstance(t, ast.Name) and isinstance(n.value, ast.Call) and _ow_call_name(n.value.func) == "other_windows":
+                        ow_vars.add(t.id)
+        # Positional adoption = ASSIGNING an unconfirmed other_windows()[0] to a variable.
+        # Passing unknown[0] to `raise action_required(session, unknown[0])` is allowed
+        # (it surfaces an unknown prompt to the caller instead of acting on it).
+        bad_subscripts: list[ast.Subscript] = []
+        for n in ast.walk(fn_node):
+            if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant) and n.slice.value == 0:
+                val = n.value
+                direct = isinstance(val, ast.Call) and _ow_call_name(val.func) == "other_windows"
+                via_var = isinstance(val, ast.Name) and val.id in ow_vars
+                if direct or via_var:
+                    bad_subscripts.append(n)
+        for assign in (st for st in ast.walk(fn_node) if isinstance(st, ast.Assign)):
+            for sub in ast.walk(assign.value):
+                if sub in bad_subscripts:
+                    failures.append(f"actions.py:{assign.lineno}: adopting other_windows()[0] ({fn_node.name}) is positional; confirm the window by a control ID or root AutomationId")
     # "Warning" must only ever be answered by code that reads the message first
     # (either verifies it, or records it as part of a modelled flow the caller opted into).
-    for m in re.finditer(r"==\s*[\"']Warning[\"']", actions):
-        line = actions.count("\n", 0, m.start()) + 1
-        window = actions[max(0, m.start() - 120):m.start() + 700]
-        reads_message = ("MessageTextBox" in window or "_capture_gcode_dialog_message(" in window
-                         or "_is_expected_confirmation(" in window)
-        if not reads_message:
-            failures.append(f"actions.py:{line}: a Warning title is answered without reading its message")
+    # Check `== "Warning"` inside the exact AST function body (never borrowing a message
+    # read from a neighbouring function's text window).
+    warned_in: dict[int, tuple[int, str]] = {}
+    for fn_node in actions_tree.body:
+        if not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        seg = ast.get_source_segment(actions, fn_node) or ""
+        for n in ast.walk(fn_node):
+            if isinstance(n, ast.Compare) and any(isinstance(op, ast.Eq) for op in n.ops):
+                operands = [n.left] + list(n.comparators)
+                if any(isinstance(o, ast.Constant) and o.value == "Warning" for o in operands):
+                    reads_message = ("MessageTextBox" in seg or "_capture_gcode_dialog_message(" in seg
+                                     or "_is_expected_confirmation(" in seg)
+                    if not reads_message:
+                        warned_in[n.lineno] = (n.lineno, fn_node.name)
+    for ln, (_n, fname) in sorted(warned_in.items()):
+        failures.append(f"actions.py:{ln}: a Warning title in {fname} is answered without reading its message")
     failures.extend(behavior_failures())
     if failures:
         for f in failures:

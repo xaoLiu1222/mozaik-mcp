@@ -749,9 +749,18 @@ def collapse_op(**kwargs) -> dict:
     return {"ok": True, "pattern": "ExpandCollapsePattern.Collapse", "element": _summarize(info)}
 
 
-def close_window_op(window_hwnd=None, window_title=None, process_name=None) -> dict:
+def close_window_op(window_hwnd=None, window_title=None, process_name=None, non_blocking: bool = False) -> dict:
     w = select_window(window_hwnd=window_hwnd, window_title=window_title, process_name=process_name)
     hwnd = w["hwnd"]
+    if non_blocking:
+        # Post WM_CLOSE without waiting for the window to process it. Synchronous
+        # WindowPattern.Close() blocks inside the worker if the app opens a modal
+        # confirmation (e.g. "Save?") during Closing. Existing callers pass nothing
+        # and keep the original synchronous behaviour.
+        ok = user32.PostMessageW(hwnd, 0x0010, 0, 0)
+        if not ok:
+            raise ControlError(f"WM_CLOSE post failed for hwnd {hwnd}")
+        return {"ok": True, "pattern": "WM_CLOSE (non-blocking post)", "window": w}
     try:
         wrapper = _window_wrapper(hwnd)
         wrapper.iface_window.Close()

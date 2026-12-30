@@ -2940,18 +2940,32 @@ _LIBRARY_MENU_ITEMS = {
     "edge_assignments": "Edge Assignments...",
 }
 
-# Prefilter for common message-box captions, used ONLY to avoid UIA round-trips on
-# obvious prompts while waiting for a library editor. This set is NOT claimed to cover
-# every caption the application can show (IL scans show many more captions exist, and
-# some are formatted dynamically). Editor safety does NOT depend on this set; it comes
-# from two structural rules in open_library_editor:
-#   1. windows that already existed before the menu click are never adopted (by hwnd);
-#   2. a candidate must not expose MessageTextBox (the message-box form `av` control).
-# Fact (observed): all 15 library editor BAMLs read from the embedded resources of
-# Mozaik.dll / MozaikData.dll (Mozaik.g.resources / MozaikData.g.resources) lack
-# MessageTextBox, while MozaikData messageboxdialog.baml has it. None of the 15 editors'
-# BAML titles or Window.set_Title strings equals any member of this set.
-# Caption matching is English-only and case-sensitive.
+# Root AutomationIds of the 15 library editor windows: each editor's BAML root x:Name
+# (none of the 15 BAMLs sets AutomationProperties.AutomationId explicitly - verified in
+# the embedded BAML bytes of Mozaik.dll / MozaikData.dll, so UIA reports Name as AutomationId).
+# open_library_editor identifies the editor POSITIVELY by this root AutomationId: any
+# other window (Notice, Save? prompt, ChoiceDialog, progress dialog, tool window) has a
+# different root AutomationId and is NEVER adopted or closed by this tool.
+_LIBRARY_EDITOR_ROOT_IDS = {
+    "products": "MyProdEditorDialog",
+    "materials": "MyMaterialsLibraryDialog",
+    "material_templates": "MyMaterialTemplateLibraryDialog",
+    "texture_groups": "MyTextureGroupEditorDialog",
+    "parts": "MyPartLibraryDialog",
+    "doors": "MyDoorLibraryDialog",
+    "drawers": "MyDrawersDialog",
+    "hardware": "MyHardwareDialog",
+    "part_templates": "MyPartFastenerDialog",
+    "inserts": "MyInsertsDialog",
+    "shapes": "MyShapeLibraryDialog",
+    "notes": "MyNoteFormatDialog",
+    "replacement_rules": "MyReplacementRulesDialog",
+    "door_column_pricing": "MyDoorColumnPricingDialog",
+    "edge_assignments": "MyEdgeAssignmentDialog",
+}
+
+# Used only to label blocking prompts when an editor fails to open. Message boxes
+# (`av` / MyMessageBoxDialog) also carry MessageTextBox, which is used structurally.
 _MESSAGE_BOX_TITLES = frozenset({
     "Notice", "Warning", "Confirm", "Error", "Finished", "Success", "Save?", "Save",
     "Save Changes?", "Save Changes", "Validation Failed", "Are You Sure?", "Invalid License",
@@ -2960,61 +2974,123 @@ _MESSAGE_BOX_TITLES = frozenset({
     "Export File Location Missing", "Close Job Required", "License Required",
 })
 
+_MESSAGE_BOX_ROOT_ID = "MyMessageBoxDialog"  # messageboxdialog.baml root x:Name
+
 
 def _is_message_box_title(title: object) -> bool:
-    """True when a window caption is one of the application's message-box captions.
-
-    Case-sensitive and English-only: the app sets `base.Title` to the resource text
-    verbatim, but a localized UI would use different captions and is not matched.
-    """
+    """True when a window caption matches a known message-box caption (English-only)."""
     return (title or "").strip() in _MESSAGE_BOX_TITLES
 
 
+def _window_root_id(session: Session, hwnd: object, timeout: float = 4.0) -> str | None:
+    """Read ONLY the root node's AutomationId (max_depth=0, max_nodes=1) with a short timeout.
+
+    Raises on RPC/UIA failure so callers can treat failure as "unverified", never as
+    "safe to adopt".
+    """
+    res = wreq(session, "get_tree", timeout=timeout, window_hwnd=hwnd, max_depth=0, max_nodes=1)
+    nodes = res.get("nodes", []) if isinstance(res, dict) else []
+    return (nodes[0].get("automation_id") or "") if nodes else ""
+
+
+def _list_windows_short(session: Session, timeout: float = 5.0) -> list[dict]:
+    return wreq(session, "list_windows", timeout=timeout).get("windows", [])
+
+
 def open_library_editor(session: Session, kind: str, close: bool = True) -> dict:
-    """Visible-only: open a Libraries menu editor and return a redacted control snapshot."""
+    """Visible-only: open a Libraries menu editor and return a redacted control snapshot.
+
+    Positive identification: only a NEW top-level window (hwnd not present before the
+    menu click) whose root AutomationId equals the expected editor's BAML root x:Name
+    is adopted, read, and (for close=True) closed. Every other window is left untouched.
+    """
     require_visible_for_menu(session, "open_library_editor")
     _require_main(session)
-    label = _LIBRARY_MENU_ITEMS.get((kind or "").strip().lower())
+    k = (kind or "").strip().lower()
+    label = _LIBRARY_MENU_ITEMS.get(k)
     if not label:
         raise AppError("invalid_argument", f"unknown library kind {kind!r}", {"kinds": sorted(_LIBRARY_MENU_ITEMS)})
-    # Snapshot windows BEFORE opening the menu: any prompt already on screen (whatever
-    # its caption, including captions never seen before) belongs to the pre-existing
-    # state and must never be adopted as (or closed as) the library editor.
-    before_hwnds = {w.get("hwnd") for w in windows(session)}
-    menu_command(session, ["Libraries", label])
+    expected_root_id = _LIBRARY_EDITOR_ROOT_IDS[k]
+
+    try:
+        before_hwnds = {w.get("hwnd") for w in _list_windows_short(session)}
+    except Exception:
+        before_hwnds = set()
+
+    menu_error = None
+    try:
+        menu_command(session, ["Libraries", label])
+    except Exception as ex:
+        # E.g. main window disabled by a modal, or handler exception surfaced via UIA.
+        # A prompt may have opened anyway; report what is on screen below.
+        menu_error = f"{type(ex).__name__}: {ex}"
+
     dlg = None
     others: list[dict] = []
+    blocking_prompt: dict | None = None
     deadline = time.time() + 15
-    while time.time() < deadline:
+    while time.time() < deadline and not dlg:
         others = []
-        for w in other_windows(session):
+        remaining = deadline - time.time()
+        try:
+            candidates = other_windows(session)
+        except Exception:
+            candidates = []
+        for w in candidates:
             if w.get("hwnd") in before_hwnds:
-                # Existed before the menu click (pre-existing prompt or stale dialog).
                 others.append(w)
                 continue
-            if _is_message_box_title(w.get("title")):
-                # Known async prompt caption (prefilter avoids a UIA call).
+            # Probe only root AutomationId, with a short budget bounded by the loop deadline.
+            # Probe errors NEVER count as "no MessageTextBox" or "safe".
+            try:
+                root_aid = _window_root_id(session, w.get("hwnd"), timeout=min(4.0, max(0.5, remaining)))
+            except Exception:
                 others.append(w)
                 continue
-            # Structural check that works for ANY caption, including dynamic ones and
-            # captions absent from _MESSAGE_BOX_TITLES: message boxes (`av`) expose
-            # MessageTextBox; all 15 library editors' BAMLs lack it (verified 15/15).
-            if find_elements(session, window_hwnd=str(w["hwnd"]), automation_id="MessageTextBox", max_results=1):
-                others.append(w)
-                continue
-            dlg = w
-            break
-        if dlg:
-            break
-        time.sleep(0.4)
+            if root_aid == expected_root_id:
+                dlg = w
+                break
+            others.append(w)
+            if blocking_prompt is None and (
+                root_aid == _MESSAGE_BOX_ROOT_ID or _is_message_box_title(w.get("title"))
+            ):
+                blocking_prompt = w
+        if not dlg:
+            time.sleep(0.4)
+
     if not dlg:
-        raise AppError("library_dialog_missing", f"Libraries > {label} did not open an editor window",
-                       {"windows": windows(session), "otherWindows": [w.get("title") for w in others]})
+        if blocking_prompt is not None:
+            try:
+                raise action_required(
+                    session, blocking_prompt,
+                    f"Libraries > {label} did not open: a dialog is on screen requiring action",
+                )
+            except Exception as ex:
+                if isinstance(ex, AppError) and getattr(ex, "code", None) == "action_required":
+                    raise
+                raise AppError(
+                    "action_required",
+                    f"Libraries > {label} did not open: a prompt dialog is blocking ({blocking_prompt.get('title')})",
+                    {"windowHwnd": blocking_prompt.get("hwnd"), "windowTitle": blocking_prompt.get("title"),
+                     "otherWindows": [x.get("title") for x in others]},
+                )
+        details: dict = {
+            "windows": [w.get("title") for w in others],
+            "otherWindows": [w.get("title") for w in others],
+        }
+        if menu_error:
+            details["menuError"] = menu_error
+        raise AppError("library_dialog_missing", f"Libraries > {label} did not open an editor window", details)
+
     hwnd = str(dlg["hwnd"])
-    controls = []
-    result = {"library": kind, "windowTitle": dlg.get("title"), "controls": controls, "closed": False}
+    controls: list[dict] = []
+    result: dict = {"library": kind, "windowTitle": dlg.get("title"), "controls": controls, "closed": False}
     try:
-        tree = get_tree(session, window_hwnd=hwnd, max_depth=12, max_nodes=600).get("nodes", [])
+        try:
+            tree = get_tree(session, window_hwnd=hwnd, max_depth=12, max_nodes=600).get("nodes", [])
+        except Exception as ex:
+            result["readError"] = f"{type(ex).__name__}: {ex}"
+            tree = []
         for n in tree:
             aid = n.get("automation_id") or ""
             ct = n.get("control_type")
@@ -3026,32 +3102,47 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
         return result
     finally:
         if close:
-            # Closing is only allowed to be lossless. If the editor has unsaved
-            # changes, Cancel/close raises a "Save?" prompt; answering it (Yes saves
-            # without the user asking, No discards their edits) is not this tool's
-            # decision to make, so nothing further is clicked and the prompt is reported.
+            # Non-blocking WM_CLOSE delivery via worker: PostMessage returns immediately
+            # even if Closing opens a modal Save? prompt (synchronous WindowPattern.Close
+            # would block the single-threaded worker until the user clicks).
             try:
-                close_btn = find_elements(session, window_hwnd=hwnd, automation_id="Cancel_Button", max_results=2)
-                if close_btn:
-                    invoke(session, close_btn[0]["id"])
-                else:
-                    wreq(session, "close_window", timeout=15, window_hwnd=hwnd)
-                time.sleep(0.4)
+                wreq(session, "close_window", timeout=8, window_hwnd=hwnd, non_blocking=True)
             except Exception:
                 pass
-            try:
-                now = windows(session)
+            poll_deadline = time.time() + 4.0
+            now: list[dict] = []
+            while True:
+                try:
+                    now = _list_windows_short(session, timeout=5.0)
+                except Exception:
+                    now = []
                 still_open = any(w.get("hwnd") == dlg.get("hwnd") for w in now)
-                save_prompt = next((w for w in now
-                                    if (w.get("title") or "").strip() in ("Save?", "Save Changes?", "Save")), None)
-                result["closed"] = not still_open and save_prompt is None
-                if save_prompt is not None:
-                    # Left for the user: the editor is still open with its Save? prompt.
-                    result["savePromptLeft"] = True
-                    result["note"] = ("the editor has unsaved changes; a Save? prompt was left on screen and nothing "
-                                      "was answered - resolve it in the UI before continuing")
-            except Exception:
-                pass
+                # Only prompts that appeared DURING THIS CALL belong to this close:
+                # a pre-existing unrelated "Save" dialog must not be blamed on the editor.
+                save_prompt = next(
+                    (w for w in now
+                     if w.get("hwnd") not in before_hwnds
+                     and (w.get("title") or "").strip() in ("Save?", "Save Changes?", "Save")),
+                    None,
+                )
+                if (not still_open and save_prompt is None) or time.time() >= poll_deadline:
+                    break
+                time.sleep(0.3)
+            still_open = any(w.get("hwnd") == dlg.get("hwnd") for w in now)
+            save_prompt = next(
+                (w for w in now
+                 if w.get("hwnd") not in before_hwnds
+                 and (w.get("title") or "").strip() in ("Save?", "Save Changes?", "Save")),
+                None,
+            )
+            result["editorStillOpen"] = still_open
+            result["closed"] = not still_open and save_prompt is None
+            if save_prompt is not None:
+                result["savePromptLeft"] = True
+                result["note"] = ("the editor may have unsaved changes; a Save? prompt was left on screen and nothing "
+                                  "was answered - resolve it in the UI before continuing")
+            elif still_open:
+                result["note"] = "the editor window is still open after a non-blocking close request"
 
 
 def account_session(session: Session, action: str = "login") -> dict:
