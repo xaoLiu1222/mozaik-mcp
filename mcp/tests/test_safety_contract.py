@@ -174,21 +174,29 @@ def behavior_failures() -> list[str]:
         actions._require_main = orig_require_main
         actions.menu_command = orig_menu_command
 
-    # open_library_editor identifies editors POSITIVELY by the expected root AutomationId
-    # (BAML root x:Name), not by negative exclusion of prompts. Static contract checks:
-    # 1. every library menu kind has its own unique root AutomationId mapping;
-    # 2. candidate adoption compares root AutomationId against expected_root_id;
-    # 3. before_hwnds is assigned before menu_command is called (lineno comparison);
-    # 4. close is posted non-blockingly (non_blocking=True) so Save? cannot wedge worker.
-    root_ids = getattr(actions, "_LIBRARY_EDITOR_ROOT_IDS", None)
-    menu_items = getattr(actions, "_LIBRARY_MENU_ITEMS", {})
-    if not root_ids:
-        failures.append("actions.py: _LIBRARY_EDITOR_ROOT_IDS missing (positive root AutomationId map required)")
-    else:
-        if set(root_ids) != set(menu_items):
-            failures.append(f"actions.py: _LIBRARY_EDITOR_ROOT_IDS keys differ from _LIBRARY_MENU_ITEMS (missing {set(menu_items) - set(root_ids)}, extra {set(root_ids) - set(menu_items)})")
-        if len(set(root_ids.values())) != len(root_ids):
-            failures.append("actions.py: _LIBRARY_EDITOR_ROOT_IDS values must be unique per kind")
+    # Positive root-AutomationId map checked against INDEPENDENT literal expectations
+    # (not self-referentially against the constant itself), plus AST checks on ordering.
+    EXPECTED_ROOTS_LITERAL = {
+        "products": "MyProdEditorDialog",
+        "materials": "MyMaterialsLibraryDialog",
+        "material_templates": "MyMaterialTemplateLibraryDialog",
+        "texture_groups": "MyTextureGroupEditorDialog",
+        "parts": "MyPartLibraryDialog",
+        "doors": "MyDoorLibraryDialog",
+        "drawers": "MyDrawersDialog",
+        "hardware": "MyHardwareDialog",
+        "part_templates": "MyPartFastenerDialog",
+        "inserts": "MyInsertsDialog",
+        "shapes": "MyShapeLibraryDialog",
+        "notes": "MyNoteFormatDialog",
+        "replacement_rules": "MyReplacementRulesDialog",
+        "door_column_pricing": "MyDoorColumnPricingDialog",
+        "edge_assignments": "MyEdgeAssignmentDialog",
+    }
+    if getattr(actions, "_LIBRARY_EDITOR_ROOT_IDS", None) != EXPECTED_ROOTS_LITERAL:
+        failures.append(f"actions.py: _LIBRARY_EDITOR_ROOT_IDS differs from verified literal map: {getattr(actions, '_LIBRARY_EDITOR_ROOT_IDS', None)}")
+    if set(getattr(actions, "_LIBRARY_MENU_ITEMS", {})) != set(EXPECTED_ROOTS_LITERAL):
+        failures.append("actions.py: _LIBRARY_MENU_ITEMS keys do not match the 15 verified editor kinds")
 
     def _call_func_name(node: ast.AST) -> str:
         if isinstance(node, ast.Name):
@@ -196,6 +204,28 @@ def behavior_failures() -> list[str]:
         if isinstance(node, ast.Attribute):
             return node.attr
         return ""
+
+    def _direct_nodes(fn: ast.AST) -> list[ast.AST]:
+        found: list[ast.AST] = []
+
+        class V(ast.NodeVisitor):
+            def visit_FunctionDef(self, node):
+                if node is fn:
+                    for st in node.body:
+                        self.visit(st)
+
+            def visit_AsyncFunctionDef(self, node):
+                self.visit_FunctionDef(node)
+
+            def visit_Lambda(self, node):
+                pass
+
+            def generic_visit(self, node):
+                found.append(node)
+                super().generic_visit(node)
+
+        V().visit(fn)
+        return found
 
     olib_node = None
     for node in ast.parse((APP / "actions.py").read_text(encoding="utf-8")).body:
@@ -205,24 +235,27 @@ def behavior_failures() -> list[str]:
     if olib_node is None:
         failures.append("actions.py: open_library_editor not found in AST")
     else:
+        dn = _direct_nodes(olib_node)
         hwnd_assigns = [
-            n.lineno for n in ast.walk(olib_node)
+            n.lineno for n in dn
             if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "before_hwnds" for t in n.targets)
         ]
-        menu_lines = [
-            n.lineno for n in ast.walk(olib_node)
-            if isinstance(n, ast.Call) and _call_func_name(n.func) == "menu_command"
-        ]
-        if not hwnd_assigns or not menu_lines or min(hwnd_assigns) > min(menu_lines):
-            failures.append("actions.py: open_library_editor must assign before_hwnds BEFORE menu_command (line order)")
+        menu_calls = [n for n in dn if isinstance(n, ast.Call) and _call_func_name(n.func) == "menu_command"]
+        if not hwnd_assigns or not menu_calls or min(hwnd_assigns) >= min(c.lineno for c in menu_calls):
+            failures.append("actions.py: open_library_editor must assign before_hwnds BEFORE menu_command in the function body")
+        if not menu_calls or not any(
+            k.arg == "async_dispatch" and isinstance(k.value, ast.Constant) and k.value.value is True
+            for k in menu_calls[0].keywords
+        ):
+            failures.append("actions.py: open_library_editor must call menu_command(..., async_dispatch=True) so modal ShowDialog cannot stall the worker")
         if not any(
             isinstance(n, ast.Compare) and any(isinstance(op, ast.Eq) for op in n.ops)
             and any(isinstance(x, ast.Name) and x.id == "expected_root_id" for x in ([n.left] + list(n.comparators)))
-            for n in ast.walk(olib_node)
+            for n in dn
         ):
             failures.append("actions.py: open_library_editor must adopt a candidate only when root AutomationId equals expected_root_id")
         nonblocking_posts = [
-            c for c in ast.walk(olib_node)
+            c for c in dn
             if isinstance(c, ast.Call) and _call_func_name(c.func) == "wreq"
             and any(k.arg == "non_blocking" and isinstance(k.value, ast.Constant) and k.value.value is True for k in c.keywords)
         ]
@@ -279,16 +312,20 @@ def behavior_failures() -> list[str]:
 
     def fake_wreq(_s, method, timeout=15, **params):
         if method == "list_windows":
+            if state.get("fail_list_windows"):
+                raise RuntimeError("simulated list_windows failure")
+            if state.get("fail_list_after_close") and closed_posts:
+                raise RuntimeError("simulated post-close list_windows timeout")
             return {"windows": list(state["windows"])}
         if method == "get_tree":
             h = int(params.get("window_hwnd"))
             wobj = next((w for w in state["windows"] if w["hwnd"] == h), None)
             if wobj is None:
-                raise actions.AppError("ui_error", "window gone", {})
+                raise RuntimeError("simulated RpcError: window gone")
             if params.get("max_depth") == 0:
                 if state["fail_probes"] > 0:
                     state["fail_probes"] -= 1
-                    raise actions.AppError("worker_timeout", "probe timed out", {})
+                    raise RuntimeError("simulated RpcError(worker_timeout): probe timed out")
                 return {"nodes": [{"id": f"root-{h}", "automation_id": wobj["root_aid"], "control_type": "Window", "name": wobj["title"]}]}
             return {"nodes": _register_nodes(h, wobj["root_aid"])}
         if method == "close_window":
@@ -306,7 +343,10 @@ def behavior_failures() -> list[str]:
             return {"ok": True}
         return {}
 
+    menu_kwargs_seen: list[dict] = []
+
     def fake_menu(_s, path, **kw):
+        menu_kwargs_seen.append(dict(kw))
         state["windows"] = list(state["windows"]) + [w for w in state["menu_add"] if w not in state["windows"]] + [editor]
         return {"ok": True}
 
@@ -323,6 +363,13 @@ def behavior_failures() -> list[str]:
         actions.wreq = fake_wreq
         actions.invoke = fake_invoke
         actions.find_elements = lambda _s, **kw: []
+        menu_kwargs_seen.clear()
+        state["windows"] = []
+        state["menu_add"] = []
+        state["dirty"] = False
+        actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
+        if not menu_kwargs_seen or menu_kwargs_seen[0].get("async_dispatch") is not True or not menu_kwargs_seen[0].get("window_hwnd"):
+            failures.append(f"actions.py: open_library_editor must call menu_command with window_hwnd and async_dispatch=True, got {menu_kwargs_seen}")
 
         # A. Non-editor NEW windows without MessageTextBox (chooser, progress) must NEVER
         #    be adopted or closed - only the window with the matching root AutomationId.
@@ -399,6 +446,42 @@ def behavior_failures() -> list[str]:
         res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
         if res.get("closed") is not True or res.get("windowTitle") != EDITOR_TITLE:
             failures.append(f"actions.py: open_library_editor failed after a transient probe error: {res}")
+
+        # G. If list_windows FAILS during close polling, do NOT report closed=True.
+        state["windows"] = []
+        state["menu_add"] = []
+        state["dirty"] = False
+        state["fail_list_windows"] = False
+        closed_posts.clear()  # so failure only triggers AFTER this test's close_window call
+        state["fail_list_after_close"] = True
+        clock = {"t": 2000.0}
+        actions.time.time = lambda: clock["t"]
+        actions.time.sleep = lambda _s: clock.__setitem__("t", clock["t"] + 1.0)
+        try:
+            res = actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
+            if res.get("closed") is not False or not res.get("closeCheckError"):
+                failures.append(f"actions.py: open_library_editor reported closed=True when post-close list_windows failed: {res}")
+        finally:
+            actions.time.time, actions.time.sleep = real_time, real_sleep
+            state["fail_list_after_close"] = False
+            state["fail_list_windows"] = False
+
+        # H. Pre-menu snapshot failure must fail CLOSED (never default to empty set and close pre-existing editor).
+        pre_existing_editor = win(100, EDITOR_TITLE, EDITOR_ROOT)
+        state["windows"] = [pre_existing_editor]
+        state["menu_add"] = []
+        state["fail_list_windows"] = True
+        state["dirty"] = False
+        closed_posts.clear()
+        try:
+            actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
+            failures.append("actions.py: open_library_editor proceeded despite failing pre-menu snapshot (fail-open)")
+        except actions.AppError as ex:
+            if ex.code != "window_snapshot_failed":
+                failures.append(f"actions.py: snapshot failure raised wrong code {ex.code!r}")
+        if 100 in closed_posts:
+            failures.append("actions.py: open_library_editor closed a pre-existing editor after snapshot failure")
+        state["fail_list_windows"] = False
     finally:
         actions.time.time, actions.time.sleep = real_time, real_sleep
         for name, value in orig.items():

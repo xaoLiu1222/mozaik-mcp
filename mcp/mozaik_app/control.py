@@ -857,7 +857,32 @@ def _find_menu_items(pid: int, item_name: str, main_hwnd: int | None = None, fir
     return found
 
 
-def menu_command_op(path, window_hwnd=None, window_title=None, process_name=None) -> dict:
+def menu_command_op(path, window_hwnd=None, window_title=None, process_name=None, async_dispatch: bool = False) -> dict:
+    if async_dispatch:
+        # Run the menu sequence on a daemon thread and return immediately. The last
+        # menu item's UIA Invoke() can block until a modal editor's ShowDialog() closes;
+        # executing it here would stall the single-threaded worker loop and delay every
+        # subsequent RPC. The worker itself does it on this thread so all pywinauto/COM
+        # wrappers belong to this thread. Existing callers pass nothing and stay sync.
+        import threading
+        import pythoncom
+
+        def _run_menu():
+            pythoncom.CoInitialize()
+            try:
+                menu_command_op(path=path, window_hwnd=window_hwnd, window_title=window_title,
+                                process_name=process_name, async_dispatch=False)
+            except Exception:
+                # Failure is observed by the caller's own window/prompt polling.
+                pass
+            finally:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_run_menu, name="mozaik-menu-async", daemon=True).start()
+        return {"ok": True, "async": True, "path": list(path) if isinstance(path, (list, tuple)) else str(path)}
     if not isinstance(path, (list, tuple)) or not path:
         raise ControlError("path must be a non-empty array of menu item names")
     w = select_window(window_hwnd=window_hwnd, window_title=window_title, process_name=process_name)

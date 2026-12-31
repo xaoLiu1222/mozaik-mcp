@@ -512,13 +512,19 @@ def require_visible_for_menu(session: Session, operation: str) -> None:
 
 
 def menu_command(session: Session, path: list[str], *, process_name: str | None = None,
-                 window_title: str | None = None, window_hwnd: str | None = None) -> dict:
+                 window_title: str | None = None, window_hwnd: str | None = None,
+                 async_dispatch: bool = False) -> dict:
     if session.mode == "hidden":
         raise AppError(
             "requires_visible_session",
             "native WPF menus cannot be opened on a non-interactive desktop; use a visible session for this menu command",
             {"path": path},
         )
+    if async_dispatch:
+        # Worker posts the menu sequence to a helper thread so a modal ShowDialog()
+        # inside a menu Click handler cannot block the worker's RPC loop.
+        return ui_result(session, "menu_command", timeout=15, path=path, process_name=process_name,
+                         window_title=window_title, window_hwnd=window_hwnd, async_dispatch=True)
     return ui_result(session, "menu_command", timeout=40, path=path, process_name=process_name,
                      window_title=window_title, window_hwnd=window_hwnd)
 
@@ -3000,51 +3006,71 @@ def _list_windows_short(session: Session, timeout: float = 5.0) -> list[dict]:
 def open_library_editor(session: Session, kind: str, close: bool = True) -> dict:
     """Visible-only: open a Libraries menu editor and return a redacted control snapshot.
 
-    Positive identification: only a NEW top-level window (hwnd not present before the
-    menu click) whose root AutomationId equals the expected editor's BAML root x:Name
-    is adopted, read, and (for close=True) closed. Every other window is left untouched.
+    Positive identification: only a NEW top-level window (hwnd present in a successful
+    pre-menu snapshot of windows; never fails open on empty set) whose root AutomationId
+    equals the expected editor's BAML root x:Name is adopted, read, and (for close=True)
+    closed via non-blocking WM_CLOSE. Every other window is left untouched.
     """
     require_visible_for_menu(session, "open_library_editor")
-    _require_main(session)
+    mw = _require_main(session)
     k = (kind or "").strip().lower()
     label = _LIBRARY_MENU_ITEMS.get(k)
     if not label:
         raise AppError("invalid_argument", f"unknown library kind {kind!r}", {"kinds": sorted(_LIBRARY_MENU_ITEMS)})
     expected_root_id = _LIBRARY_EDITOR_ROOT_IDS[k]
 
-    try:
-        before_hwnds = {w.get("hwnd") for w in _list_windows_short(session)}
-    except Exception:
-        before_hwnds = set()
+    # Pre-menu snapshot must SUCCEED (fail-closed): an empty set on failure would let a
+    # pre-existing editor of the same kind pass the "new window" test and be closed.
+    before_hwnds: set | None = None
+    last_snap_err: Exception | None = None
+    for _ in range(3):
+        try:
+            before_hwnds = {w.get("hwnd") for w in _list_windows_short(session, timeout=5.0)}
+            break
+        except Exception as ex:
+            last_snap_err = ex
+    if before_hwnds is None:
+        raise AppError("window_snapshot_failed",
+                       f"could not snapshot windows before opening Libraries > {label}",
+                       {"error": str(last_snap_err)})
+    if mw.get("hwnd") is not None:
+        before_hwnds.add(mw.get("hwnd"))
 
     menu_error = None
     try:
-        menu_command(session, ["Libraries", label])
+        # async_dispatch runs menu Invoke() on a worker helper thread: if the menu item's
+        # Click handler blocks in ShowDialog(), the worker's main RPC loop stays responsive.
+        menu_command(session, ["Libraries", label], window_hwnd=str(mw["hwnd"]), async_dispatch=True)
     except Exception as ex:
-        # E.g. main window disabled by a modal, or handler exception surfaced via UIA.
-        # A prompt may have opened anyway; report what is on screen below.
         menu_error = f"{type(ex).__name__}: {ex}"
 
+    save_titles = ("Save?", "Save Changes?", "Save", "Save Changes")
     dlg = None
     others: list[dict] = []
     blocking_prompt: dict | None = None
     deadline = time.time() + 15
     while time.time() < deadline and not dlg:
         others = []
+        # Only prompts visible RIGHT NOW count; a prompt that closed mid-wait must not
+        # be reported later by a stale hwnd.
+        blocking_prompt = None
         remaining = deadline - time.time()
         try:
-            candidates = other_windows(session)
+            raw_wins = _list_windows_short(session, timeout=min(5.0, max(0.5, remaining)))
+            candidates = [w for w in raw_wins if not _ignore_window(w)]
         except Exception:
             candidates = []
         for w in candidates:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
             if w.get("hwnd") in before_hwnds:
                 others.append(w)
                 continue
-            # Probe only root AutomationId, with a short budget bounded by the loop deadline.
-            # Probe errors NEVER count as "no MessageTextBox" or "safe".
             try:
-                root_aid = _window_root_id(session, w.get("hwnd"), timeout=min(4.0, max(0.5, remaining)))
+                root_aid = _window_root_id(session, w.get("hwnd"), timeout=min(3.0, max(0.5, remaining)))
             except Exception:
+                # Probe failure is unknown, never safe: do not adopt this window.
                 others.append(w)
                 continue
             if root_aid == expected_root_id:
@@ -3061,18 +3087,19 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
     if not dlg:
         if blocking_prompt is not None:
             try:
-                raise action_required(
-                    session, blocking_prompt,
-                    f"Libraries > {label} did not open: a dialog is on screen requiring action",
-                )
+                # message=None lets _dialog_payload read the actual MessageTextBox text
+                # (e.g. which lock owner holds Materials.dat), not a generic caption.
+                raise action_required(session, blocking_prompt, None)
             except Exception as ex:
                 if isinstance(ex, AppError) and getattr(ex, "code", None) == "action_required":
+                    if menu_error:
+                        ex.details.setdefault("menuError", menu_error)
                     raise
                 raise AppError(
                     "action_required",
                     f"Libraries > {label} did not open: a prompt dialog is blocking ({blocking_prompt.get('title')})",
                     {"windowHwnd": blocking_prompt.get("hwnd"), "windowTitle": blocking_prompt.get("title"),
-                     "otherWindows": [x.get("title") for x in others]},
+                     "menuError": menu_error, "otherWindows": [x.get("title") for x in others]},
                 )
         details: dict = {
             "windows": [w.get("title") for w in others],
@@ -3084,7 +3111,8 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
 
     hwnd = str(dlg["hwnd"])
     controls: list[dict] = []
-    result: dict = {"library": kind, "windowTitle": dlg.get("title"), "controls": controls, "closed": False}
+    result: dict = {"library": kind, "windowTitle": dlg.get("title"), "controls": controls, "closed": False,
+                    "editorStillOpen": True}
     try:
         try:
             tree = get_tree(session, window_hwnd=hwnd, max_depth=12, max_nodes=600).get("nodes", [])
@@ -3102,48 +3130,56 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
         return result
     finally:
         if close:
-            # Non-blocking WM_CLOSE delivery via worker: PostMessage returns immediately
-            # even if Closing opens a modal Save? prompt (synchronous WindowPattern.Close
-            # would block the single-threaded worker until the user clicks).
             try:
                 wreq(session, "close_window", timeout=8, window_hwnd=hwnd, non_blocking=True)
-            except Exception:
-                pass
+            except Exception as ex:
+                result["closeError"] = f"{type(ex).__name__}: {ex}"
             poll_deadline = time.time() + 4.0
-            now: list[dict] = []
+            last_known: list[dict] | None = None
+            close_check_error = None
             while True:
                 try:
-                    now = _list_windows_short(session, timeout=5.0)
-                except Exception:
-                    now = []
+                    last_known = _list_windows_short(session, timeout=min(5.0, max(0.5, poll_deadline - time.time())))
+                    close_check_error = None
+                except Exception as ex:
+                    # RPC failure is NOT "window closed": keep the last successful snapshot
+                    # (or assume still open if we never got one) and never report closed=True.
+                    close_check_error = f"{type(ex).__name__}: {ex}"
+                now = last_known if last_known is not None else [dlg]
                 still_open = any(w.get("hwnd") == dlg.get("hwnd") for w in now)
-                # Only prompts that appeared DURING THIS CALL belong to this close:
-                # a pre-existing unrelated "Save" dialog must not be blamed on the editor.
                 save_prompt = next(
                     (w for w in now
                      if w.get("hwnd") not in before_hwnds
-                     and (w.get("title") or "").strip() in ("Save?", "Save Changes?", "Save")),
+                     and (w.get("title") or "").strip() in save_titles),
                     None,
                 )
-                if (not still_open and save_prompt is None) or time.time() >= poll_deadline:
+                verified_gone = (last_known is not None and close_check_error is None
+                                 and not still_open and save_prompt is None)
+                if verified_gone or time.time() >= poll_deadline:
                     break
                 time.sleep(0.3)
+            now = last_known if last_known is not None else [dlg]
             still_open = any(w.get("hwnd") == dlg.get("hwnd") for w in now)
             save_prompt = next(
                 (w for w in now
                  if w.get("hwnd") not in before_hwnds
-                 and (w.get("title") or "").strip() in ("Save?", "Save Changes?", "Save")),
+                 and (w.get("title") or "").strip() in save_titles),
                 None,
             )
-            result["editorStillOpen"] = still_open
-            result["closed"] = not still_open and save_prompt is None
+            result["editorStillOpen"] = still_open or close_check_error is not None
+            result["closed"] = (last_known is not None and close_check_error is None
+                                and not still_open and save_prompt is None)
+            if close_check_error is not None:
+                result["closeCheckError"] = close_check_error
             if save_prompt is not None:
                 result["savePromptLeft"] = True
                 result["note"] = ("the editor may have unsaved changes; a Save? prompt was left on screen and nothing "
                                   "was answered - resolve it in the UI before continuing")
-            elif still_open:
-                result["note"] = "the editor window is still open after a non-blocking close request"
-
+            elif result["closed"] is False:
+                if close_check_error is not None:
+                    result["note"] = "could not confirm editor closure (window-list query failed); editor is assumed still open"
+                else:
+                    result["note"] = "the editor window is still open after a non-blocking close request"
 
 def account_session(session: Session, action: str = "login") -> dict:
     """Visible-only: invoke Help > Log in to Cyncly Account / Logout of Cyncly Account."""
