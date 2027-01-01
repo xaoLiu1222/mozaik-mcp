@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ctypes
 import json
+import sys
+import threading
 import time
 from collections import deque
 from ctypes import wintypes
@@ -857,34 +859,74 @@ def _find_menu_items(pid: int, item_name: str, main_hwnd: int | None = None, fir
     return found
 
 
+def _collapse_leftover_menus(pid: int, main_hwnd: int | None = None) -> None:
+    """Best-effort collapse of expanded first-level menus left open by a failed sequence."""
+    for wrec in [w for w in visible_windows() if w["pid"] == pid]:
+        if main_hwnd and wrec["hwnd"] != main_hwnd:
+            continue
+        try:
+            root = _window_wrapper(wrec["hwnd"])
+            for child in root.children():
+                try:
+                    if (child.element_info.control_type or "") != "MenuItem":
+                        continue
+                    if int(child.iface_expand_collapse.CurrentExpandCollapseState) == 1:
+                        child.iface_expand_collapse.Collapse()
+                except Exception:
+                    continue
+        except Exception:
+            continue
+
+
+_ASYNC_MENU_LOCK = threading.Lock()
+
+
 def menu_command_op(path, window_hwnd=None, window_title=None, process_name=None, async_dispatch: bool = False) -> dict:
+    if not isinstance(path, (list, tuple)) or not path:
+        raise ControlError("path must be a non-empty array of menu item names")
     if async_dispatch:
-        # Run the menu sequence on a daemon thread and return immediately. The last
-        # menu item's UIA Invoke() can block until a modal editor's ShowDialog() closes;
-        # executing it here would stall the single-threaded worker loop and delay every
-        # subsequent RPC. The worker itself does it on this thread so all pywinauto/COM
-        # wrappers belong to this thread. Existing callers pass nothing and stay sync.
-        import threading
+        # Run the menu sequence on ONE daemon thread at a time (single-flight lock) and
+        # return immediately. The last menu item's UIA Invoke() can block until a modal
+        # ShowDialog() closes; running it on the worker loop would stall every RPC, while
+        # starting a second overlapping menu thread would race a disabled main window.
         import pythoncom
+        import traceback
+
+        if not _ASYNC_MENU_LOCK.acquire(blocking=False):
+            raise ControlError("another async menu_command is already running")
 
         def _run_menu():
-            pythoncom.CoInitialize()
+            target_pid, target_hwnd = None, window_hwnd
             try:
+                pythoncom.CoInitialize()
+            except Exception:
+                pass
+            try:
+                try:
+                    w = select_window(window_hwnd=window_hwnd, window_title=window_title, process_name=process_name)
+                    target_pid, target_hwnd = w.get("pid"), w.get("hwnd")
+                except Exception:
+                    pass
                 menu_command_op(path=path, window_hwnd=window_hwnd, window_title=window_title,
                                 process_name=process_name, async_dispatch=False)
-            except Exception:
-                # Failure is observed by the caller's own window/prompt polling.
-                pass
+            except Exception as ex:
+                traceback.print_exc(file=sys.stderr)
+                print(f"[mozaik-mcp worker] async menu_command failed for {list(path)}: {ex}", file=sys.stderr, flush=True)
+                if target_pid is not None:
+                    _collapse_leftover_menus(target_pid, target_hwnd)
             finally:
                 try:
                     pythoncom.CoUninitialize()
                 except Exception:
                     pass
+                _ASYNC_MENU_LOCK.release()
 
-        threading.Thread(target=_run_menu, name="mozaik-menu-async", daemon=True).start()
-        return {"ok": True, "async": True, "path": list(path) if isinstance(path, (list, tuple)) else str(path)}
-    if not isinstance(path, (list, tuple)) or not path:
-        raise ControlError("path must be a non-empty array of menu item names")
+        try:
+            threading.Thread(target=_run_menu, name="mozaik-menu-async", daemon=True).start()
+        except Exception:
+            _ASYNC_MENU_LOCK.release()
+            raise
+        return {"ok": True, "async": True, "path": list(path)}
     w = select_window(window_hwnd=window_hwnd, window_title=window_title, process_name=process_name)
     pid = w["pid"]
     main_hwnd = w["hwnd"]

@@ -174,6 +174,35 @@ def behavior_failures() -> list[str]:
         actions._require_main = orig_require_main
         actions.menu_command = orig_menu_command
 
+    # Real unit checks for menu_command_op async_dispatch guards (no Mozaik needed):
+    # (a) path validation runs before async branch (empty path raises in async mode too);
+    # (b) single-flight lock rejects a second async menu while one is still running.
+    sys.path.insert(0, str(ROOT / "mcp"))
+    from mozaik_app import control as mcp_control
+    for bad_path in ([], None):
+        try:
+            mcp_control.menu_command_op(bad_path, async_dispatch=True)
+            failures.append(f"control.py: menu_command_op(path={bad_path!r}, async_dispatch=True) returned instead of raising ControlError")
+        except mcp_control.ControlError:
+            pass
+        except Exception as ex:
+            failures.append(f"control.py: menu_command_op bad path raised {type(ex).__name__}, expected ControlError")
+    if not hasattr(mcp_control, "_ASYNC_MENU_LOCK"):
+        failures.append("control.py: _ASYNC_MENU_LOCK single-flight lock missing for async menu_command")
+    else:
+        mcp_control._ASYNC_MENU_LOCK.acquire()
+        try:
+            mcp_control.menu_command_op(["Libraries", "Materials..."], async_dispatch=True)
+            failures.append("control.py: menu_command_op(async_dispatch=True) started a second thread while one was running (no single-flight guard)")
+        except mcp_control.ControlError:
+            pass
+        except Exception as ex:
+            failures.append(f"control.py: async single-flight rejection raised {type(ex).__name__}, expected ControlError")
+        finally:
+            mcp_control._ASYNC_MENU_LOCK.release()
+        if mcp_control._ASYNC_MENU_LOCK.locked():
+            failures.append("control.py: _ASYNC_MENU_LOCK leaked locked state after rejection")
+
     # Positive root-AutomationId map checked against INDEPENDENT literal expectations
     # (not self-referentially against the constant itself), plus AST checks on ordering.
     EXPECTED_ROOTS_LITERAL = {
@@ -312,6 +341,9 @@ def behavior_failures() -> list[str]:
 
     def fake_wreq(_s, method, timeout=15, **params):
         if method == "list_windows":
+            if state.get("fail_list_windows_count", 0) > 0:
+                state["fail_list_windows_count"] -= 1
+                raise RuntimeError("simulated pre-menu list_windows transient failure")
             if state.get("fail_list_windows"):
                 raise RuntimeError("simulated list_windows failure")
             if state.get("fail_list_after_close") and closed_posts:
@@ -466,22 +498,30 @@ def behavior_failures() -> list[str]:
             state["fail_list_after_close"] = False
             state["fail_list_windows"] = False
 
-        # H. Pre-menu snapshot failure must fail CLOSED (never default to empty set and close pre-existing editor).
+        # H. Pre-menu snapshot transient failure (first 3 list_windows calls fail, then
+        #    recovery) must fail CLOSED (raise window_snapshot_failed). If a broken impl
+        #    fell back to before_hwnds=set() and proceeded, post-menu list_windows now
+        #    SUCCEEDS so the broken impl really reaches adoption and close of window 100.
         pre_existing_editor = win(100, EDITOR_TITLE, EDITOR_ROOT)
         state["windows"] = [pre_existing_editor]
         state["menu_add"] = []
-        state["fail_list_windows"] = True
+        state["fail_list_windows_count"] = 3
         state["dirty"] = False
         closed_posts.clear()
         try:
-            actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
-            failures.append("actions.py: open_library_editor proceeded despite failing pre-menu snapshot (fail-open)")
-        except actions.AppError as ex:
-            if ex.code != "window_snapshot_failed":
-                failures.append(f"actions.py: snapshot failure raised wrong code {ex.code!r}")
-        if 100 in closed_posts:
-            failures.append("actions.py: open_library_editor closed a pre-existing editor after snapshot failure")
-        state["fail_list_windows"] = False
+            try:
+                actions.open_library_editor(types.SimpleNamespace(mode="visible"), "replacement_rules", close=True)
+                failures.append("actions.py: open_library_editor proceeded despite failing pre-menu snapshot (fail-open)")
+            except actions.AppError as ex:
+                if ex.code != "window_snapshot_failed":
+                    failures.append(f"actions.py: snapshot failure raised wrong code {ex.code!r}")
+            except Exception as ex:
+                failures.append(f"actions.py: snapshot failure raised non-AppError {type(ex).__name__}: {ex}")
+            if 100 in closed_posts:
+                failures.append("actions.py: open_library_editor closed a pre-existing editor after snapshot failure")
+        finally:
+            state["fail_list_windows_count"] = 0
+            state["fail_list_windows"] = False
     finally:
         actions.time.time, actions.time.sleep = real_time, real_sleep
         for name, value in orig.items():
