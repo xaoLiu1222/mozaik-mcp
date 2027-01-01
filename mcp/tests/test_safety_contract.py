@@ -178,7 +178,11 @@ def behavior_failures() -> list[str]:
     # (a) path validation runs before async branch (empty path raises in async mode too);
     # (b) single-flight lock rejects a second async menu while one is still running.
     sys.path.insert(0, str(ROOT / "mcp"))
-    from mozaik_app import control as mcp_control
+    import warnings
+    with warnings.catch_warnings():
+        # pywinauto emits "Revert to STA COM threading mode" on first import; keep stdout clean for runner summaries.
+        warnings.filterwarnings("ignore", message="Revert to STA COM threading mode", category=UserWarning)
+        from mozaik_app import control as mcp_control
     for bad_path in ([], None):
         try:
             mcp_control.menu_command_op(bad_path, async_dispatch=True)
