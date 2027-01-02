@@ -860,16 +860,22 @@ def _find_menu_items(pid: int, item_name: str, main_hwnd: int | None = None, fir
 
 
 def _collapse_leftover_menus(pid: int, main_hwnd: int | None = None) -> None:
-    """Best-effort collapse of expanded first-level menus left open by a failed sequence."""
-    for wrec in [w for w in visible_windows() if w["pid"] == pid]:
+    """Best-effort collapse of expanded menu items left open by a failed sequence.
+
+    WPF menu bars wrap MenuItems inside a Menu container, so use the same tree search
+    as menu lookup rather than root.children() alone. Never raises out of best-effort cleanup.
+    """
+    try:
+        wins = [w for w in visible_windows() if w["pid"] == pid]
+    except Exception:
+        return
+    for wrec in wins:
         if main_hwnd and wrec["hwnd"] != main_hwnd:
             continue
         try:
             root = _window_wrapper(wrec["hwnd"])
-            for child in root.children():
+            for child, _inf in _menu_matches_in_wrapper(root):
                 try:
-                    if (child.element_info.control_type or "") != "MenuItem":
-                        continue
                     if int(child.iface_expand_collapse.CurrentExpandCollapseState) == 1:
                         child.iface_expand_collapse.Collapse()
                 except Exception:

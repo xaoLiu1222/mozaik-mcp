@@ -207,6 +207,40 @@ def behavior_failures() -> list[str]:
         if mcp_control._ASYNC_MENU_LOCK.locked():
             failures.append("control.py: _ASYNC_MENU_LOCK leaked locked state after rejection")
 
+        # Real daemon-thread lifecycle test: start async menu with a failing internal step
+        # and verify _run_menu releases the lock in its own `finally` (not just reject path).
+        orig_select = mcp_control.select_window
+        orig_find_items = mcp_control._find_menu_items
+        orig_collapse = mcp_control._collapse_leftover_menus
+        import io as _io
+        import time as _time
+        import contextlib as _ctx
+        err_buf = _io.StringIO()
+        try:
+            mcp_control.select_window = lambda **kw: {"pid": 999999, "hwnd": 999999, "title": "Fake Main"}
+            def _boom_find(*a, **kw):
+                raise mcp_control.ControlError("simulated menu lookup failure inside daemon thread")
+            mcp_control._find_menu_items = _boom_find
+            collapsed_calls: list[tuple] = []
+            mcp_control._collapse_leftover_menus = lambda pid, hwnd=None: collapsed_calls.append((pid, hwnd))
+            with _ctx.redirect_stderr(err_buf):
+                r = mcp_control.menu_command_op(["FakeTop", "FakeLeaf"], window_hwnd=999999, async_dispatch=True)
+                deadline = _time.time() + 3.0
+                while mcp_control._ASYNC_MENU_LOCK.locked() and _time.time() < deadline:
+                    _time.sleep(0.05)
+            if not r.get("async"):
+                failures.append("control.py: async menu_command_op did not return async marker")
+            if mcp_control._ASYNC_MENU_LOCK.locked():
+                failures.append("control.py: _run_menu did not release _ASYNC_MENU_LOCK after thread failure")
+            if not collapsed_calls:
+                failures.append("control.py: failed daemon menu sequence did not invoke _collapse_leftover_menus")
+            if "Traceback" not in err_buf.getvalue():
+                failures.append("control.py: failed daemon menu sequence did not log a traceback to stderr")
+        finally:
+            mcp_control.select_window = orig_select
+            mcp_control._find_menu_items = orig_find_items
+            mcp_control._collapse_leftover_menus = orig_collapse
+
     # Positive root-AutomationId map checked against INDEPENDENT literal expectations
     # (not self-referentially against the constant itself), plus AST checks on ordering.
     EXPECTED_ROOTS_LITERAL = {
@@ -509,8 +543,9 @@ def behavior_failures() -> list[str]:
         pre_existing_editor = win(100, EDITOR_TITLE, EDITOR_ROOT)
         state["windows"] = [pre_existing_editor]
         state["menu_add"] = []
-        state["fail_list_windows_count"] = 3
+        state["fail_list_windows_count"] = getattr(actions, "_SNAPSHOT_ATTEMPTS", 3)
         state["dirty"] = False
+        actions.menu_command = fake_menu  # explicit, not dependent on scenario F order
         closed_posts.clear()
         try:
             try:

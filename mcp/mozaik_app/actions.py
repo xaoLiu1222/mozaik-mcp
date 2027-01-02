@@ -2981,6 +2981,7 @@ _MESSAGE_BOX_TITLES = frozenset({
 })
 
 _MESSAGE_BOX_ROOT_ID = "MyMessageBoxDialog"  # messageboxdialog.baml root x:Name
+_SNAPSHOT_ATTEMPTS = 3  # retries for the fail-closed pre-menu window snapshot
 
 
 def _is_message_box_title(title: object) -> bool:
@@ -3023,7 +3024,7 @@ def open_library_editor(session: Session, kind: str, close: bool = True) -> dict
     # pre-existing editor of the same kind pass the "new window" test and be closed.
     before_hwnds: set | None = None
     last_snap_err: Exception | None = None
-    for _ in range(3):
+    for _ in range(_SNAPSHOT_ATTEMPTS):
         try:
             before_hwnds = {w.get("hwnd") for w in _list_windows_short(session, timeout=5.0)}
             break

@@ -61,6 +61,7 @@
 - 会话/任务：`start_session`、`attach_session`、`get_session`、`restart_session`、`close_session`、`get_screenshot`、`get_task`、`wait_task`、`cancel_task`
 - Job：`list_jobs`、`get_job`、`open_job`、`save_job`、`close_job`、`delete_job`、`restore_job`、`move_job_to_category`、`create_job`、`copy_job`、`rename_job`、`import_job`、`export_job`
 - 只读目录：`get_rooms`、`get_saved_views`、`list_room_templates`、`list_product_library`、`list_libraries`、`get_library_item`、`get_exports`（visible-only：`open_library_editor`）
+  - `open_library_editor(kind, close=True)` 按根 `AutomationId`（BAML 根 `x:Name`）正向识别新打开的库编辑器，菜单经 `menu_command(..., async_dispatch=True)` 异步派发（**单飞**：前一次异步菜单未结束时拒绝叠加，失败 `details.menuError` 记录同步派发拒绝原因，异步线程内失败见 worker stderr 日志）；菜单前窗口快照失败抛 `window_snapshot_failed`（fail-closed）。关闭用非阻塞 `WM_CLOSE`，不代答 `Save?`（留 `savePromptLeft`）；详见 `mcp/release/README.md`。
 - Room 交互：`select_room`、`room_viewer`、`rename_room`、`create_room`、`clear_room`、`save_current_view`、`product_viewer`、`update_room_settings`、`autobuild_tops`、`autobuild_molding`、`get_room_tab_state`
 - Order 只读：`get_order`
 - 导出（部分）：`export_pricing_csv`
